@@ -748,6 +748,7 @@ class GeminiSandboxClient:
         submit_background: bool = True,
         max_total_tokens: int = 0,
         proxy: str = "",
+        system_instruction: str = "",
     ) -> None:
         raw_keys = list(api_keys or [])
         if api_key:
@@ -764,6 +765,7 @@ class GeminiSandboxClient:
         except (TypeError, ValueError):
             self.max_total_tokens = 0
         self.proxy = (proxy or "").strip()
+        self.system_instruction = (system_instruction or "").strip()
 
     @property
     def model_label(self) -> str:
@@ -953,6 +955,7 @@ class GeminiSandboxClient:
         background: bool | None = None,
         network: dict[str, Any] | None = None,
         images: list[dict[str, Any]] | None = None,
+        system_instruction: str | None = None,
     ) -> dict[str, Any]:
         prompt = (prompt or "").strip()
         if not prompt:
@@ -984,6 +987,13 @@ class GeminiSandboxClient:
             ),
             "environment": env,
         }
+        inst = (
+            self.system_instruction
+            if system_instruction is None
+            else str(system_instruction or "")
+        ).strip()
+        if inst:
+            payload["system_instruction"] = inst
         agent_config = self._agent_config()
         if agent_config:
             payload["agent_config"] = agent_config
@@ -1308,6 +1318,64 @@ class GeminiSandboxClient:
         if not status:
             raise GeminiClientError("交互响应缺少 status 字段。")
         return status
+
+    async def cancel_interaction(
+        self, task_id: str, *, api_key: str | None = None
+    ) -> dict[str, Any]:
+        """停止运行中的单条交互。
+
+        官方提供 POST /v1beta/interactions/{id}/cancel；若网关不支持（返回 404/405/501），
+        兼容回退至 DELETE /v1beta/interactions/{id} 直接停止并移除运行中交互。
+        """
+        self.require_api_key()
+        task_id = (task_id or "").strip()
+        if not task_id:
+            raise GeminiClientError("task_id 不能为空。")
+        if ".." in task_id or "\x00" in task_id:
+            raise GeminiClientError("task_id 含非法路径字符。")
+        target_key = api_key or (self.api_keys[0] if self.api_keys else None)
+        if not target_key:
+            raise GeminiClientError("没有可用的 Gemini API Key。")
+        encoded = quote(task_id, safe="")
+        cancel_url = f"{GEMINI_INTERACTIONS_URL}/{encoded}/cancel"
+        delete_url = f"{GEMINI_INTERACTIONS_URL}/{encoded}"
+        async with httpx.AsyncClient(
+            **self._client_kwargs(RETRIEVE_GET_TIMEOUT, target_key)
+        ) as client:
+            try:
+                resp = await client.post(cancel_url)
+                if resp.status_code in (404, 405, 501):
+                    del_resp = await client.delete(delete_url)
+                    if del_resp.status_code < 400:
+                        return {"id": task_id, "status": "cancelled"}
+                    raise GeminiClientError(
+                        self._format_http_error(del_resp, "停止任务"),
+                        status_code=del_resp.status_code,
+                    )
+            except GeminiClientError:
+                raise
+            except httpx.TimeoutException as e:
+                raise GeminiClientError("停止任务超时。") from e
+            except httpx.HTTPError as e:
+                raise GeminiClientError(f"停止任务网络错误: {e}") from e
+        if resp.status_code >= 400:
+            raise GeminiClientError(
+                self._format_http_error(resp, "停止任务"),
+                status_code=resp.status_code,
+            )
+        try:
+            payload = resp.json() if (resp.text or "").strip() else {}
+        except Exception:
+            payload = {}
+        data = unwrap_interaction(payload)
+        if not isinstance(data, dict) or not data:
+            return {"id": task_id, "status": "cancelled"}
+        result = dict(data)
+        if not str(result.get("id") or "").strip():
+            result["id"] = task_id
+        if not str(result.get("status") or "").strip():
+            result["status"] = "cancelled"
+        return result
 
     async def delete_interaction(
         self, task_id: str, *, api_key: str | None = None

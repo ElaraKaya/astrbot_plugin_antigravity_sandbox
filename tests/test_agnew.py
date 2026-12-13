@@ -6,9 +6,9 @@ Run in the astrbot container with python -B -m unittest discover -s <tests>.
 """
 from __future__ import annotations
 
-import importlib.util
 import asyncio
 import copy
+import importlib.util
 import json
 import sys
 import tempfile
@@ -20,9 +20,9 @@ from unittest.mock import AsyncMock, Mock, patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-import httpx  # noqa: E402
+import httpx
 
-from gemini_client import GeminiClientError, GeminiSandboxClient  # noqa: E402
+from gemini_client import GeminiClientError, GeminiSandboxClient
 
 
 class _ClientStub:
@@ -47,6 +47,11 @@ class _ClientStub:
         if self.status_exc is not None:
             raise self.status_exc
         return self.status
+
+    async def get_interaction(self, task_id, *, api_key=None):
+        if self.status_exc is not None:
+            raise self.status_exc
+        return {"id": task_id, "status": self.status, "output_text": ""}
 
     async def get_environment(self, env_id, *, api_key=None):
         raise AssertionError("unexpected environment fetch")
@@ -90,8 +95,211 @@ class _AdoptClient:
         return []
 
 
+def _install_astrbot_stubs() -> None:
+    import inspect
+    from typing import Any
+
+    class _NullLogger:
+        def info(self, *args, **kwargs):
+            pass
+
+        def warning(self, *args, **kwargs):
+            pass
+
+        def error(self, *args, **kwargs):
+            pass
+
+        def debug(self, *args, **kwargs):
+            pass
+
+    class GreedyStr(str):
+        pass
+
+    class CommandFilter:
+        def __init__(self, command_name: str, alias=None, handler_md=None):
+            self.command_name = command_name
+            self.alias = alias or set()
+            self.handler_params: dict[str, Any] = {}
+            if handler_md is not None and getattr(handler_md, "handler", None) is not None:
+                sig = inspect.signature(handler_md.handler)
+                for name, param in list(sig.parameters.items())[2:]:
+                    ann = param.annotation
+                    if ann is GreedyStr or ann == "GreedyStr":
+                        self.handler_params[name] = GreedyStr
+                    elif ann is inspect.Parameter.empty:
+                        self.handler_params[name] = str
+                    else:
+                        self.handler_params[name] = ann
+
+        def validate_and_convert_params(self, params: list[str], handler_params: dict):
+            result: dict[str, Any] = {}
+            idx = 0
+            for name, ptype in handler_params.items():
+                if ptype is GreedyStr or ptype == "GreedyStr":
+                    result[name] = " ".join(params[idx:])
+                    idx = len(params)
+                elif idx < len(params):
+                    result[name] = params[idx]
+                    idx += 1
+                else:
+                    result[name] = ""
+            return result
+
+    class _FilterNamespace:
+        PermissionType = types.SimpleNamespace(ADMIN="admin", MEMBER="member")
+
+        @staticmethod
+        def command(*args, **kwargs):
+            def deco(fn):
+                return fn
+            return deco
+
+        @staticmethod
+        def on_waiting_llm_request(*args, **kwargs):
+            def deco(fn):
+                return fn
+            return deco
+
+        @staticmethod
+        def permission_type(*args, **kwargs):
+            def deco(fn):
+                return fn
+            return deco
+
+    class MessageChain:
+        def __init__(self, chain=None):
+            self.chain = list(chain or [])
+
+    class AstrMessageEvent:
+        pass
+
+    class Context:
+        pass
+
+    class Star:
+        def __init__(self, context=None, config=None):
+            self.context = context
+            self.config = config
+
+    class StarTools:
+        @staticmethod
+        def get_data_dir(plugin_name: str = "") -> Path:
+            return Path(tempfile.gettempdir()) / (plugin_name or "astrbot_plugin")
+
+    class Plain:
+        def __init__(self, text: str = "", **kwargs):
+            self.text = text
+
+    class Image:
+        def __init__(self, file: str = "", url: str = "", **kwargs):
+            self.file = file
+            self.url = url or file
+
+        async def convert_to_file_path(self) -> str:
+            return self.file
+
+    class File:
+        def __init__(self, name: str = "", file: str = "", url: str = "", **kwargs):
+            self.name = name
+            self.file = file
+            self.url = url
+
+        async def get_file(self) -> str:
+            return self.file
+
+    class Reply:
+        def __init__(self, id: str = "", chain: list[Any] | None = None, **kwargs):
+            self.id = id
+            self.chain = list(chain or [])
+
+    class At:
+        def __init__(self, qq: str = "", **kwargs):
+            self.qq = qq
+
+    class ContextWrapper:
+        def __class_getitem__(cls, item):
+            return cls
+
+    class FunctionTool:
+        def __class_getitem__(cls, item):
+            return cls
+
+    class AstrAgentContext:
+        pass
+
+    astrbot_mod = types.ModuleType("astrbot")
+    api_mod = types.ModuleType("astrbot.api")
+    event_mod = types.ModuleType("astrbot.api.event")
+    star_mod = types.ModuleType("astrbot.api.star")
+    comp_mod = types.ModuleType("astrbot.api.message_components")
+    core_mod = types.ModuleType("astrbot.core")
+    agent_mod = types.ModuleType("astrbot.core.agent")
+    run_ctx_mod = types.ModuleType("astrbot.core.agent.run_context")
+    tool_mod = types.ModuleType("astrbot.core.agent.tool")
+    astr_ctx_mod = types.ModuleType("astrbot.core.astr_agent_context")
+    core_star_mod = types.ModuleType("astrbot.core.star")
+    core_filter_mod = types.ModuleType("astrbot.core.star.filter")
+    cmd_mod = types.ModuleType("astrbot.core.star.filter.command")
+
+    api_mod.AstrBotConfig = dict
+    api_mod.logger = _NullLogger()
+    api_mod.event = event_mod
+    api_mod.star = star_mod
+    api_mod.message_components = comp_mod
+
+    event_mod.AstrMessageEvent = AstrMessageEvent
+    event_mod.MessageChain = MessageChain
+    event_mod.filter = _FilterNamespace
+
+    star_mod.Context = Context
+    star_mod.Star = Star
+    star_mod.StarTools = StarTools
+
+    comp_mod.Plain = Plain
+    comp_mod.Image = Image
+    comp_mod.File = File
+    comp_mod.Reply = Reply
+    comp_mod.At = At
+
+    core_mod.html_renderer = None
+    core_mod.agent = agent_mod
+    core_mod.astr_agent_context = astr_ctx_mod
+    core_mod.star = core_star_mod
+
+    run_ctx_mod.ContextWrapper = ContextWrapper
+    tool_mod.FunctionTool = FunctionTool
+    tool_mod.ToolExecResult = Any
+    astr_ctx_mod.AstrAgentContext = AstrAgentContext
+
+    cmd_mod.GreedyStr = GreedyStr
+    cmd_mod.CommandFilter = CommandFilter
+
+    astrbot_mod.api = api_mod
+    astrbot_mod.core = core_mod
+
+    for mod_name, mod_obj in (
+        ("astrbot", astrbot_mod),
+        ("astrbot.api", api_mod),
+        ("astrbot.api.event", event_mod),
+        ("astrbot.api.star", star_mod),
+        ("astrbot.api.message_components", comp_mod),
+        ("astrbot.core", core_mod),
+        ("astrbot.core.agent", agent_mod),
+        ("astrbot.core.agent.run_context", run_ctx_mod),
+        ("astrbot.core.agent.tool", tool_mod),
+        ("astrbot.core.astr_agent_context", astr_ctx_mod),
+        ("astrbot.core.star", core_star_mod),
+        ("astrbot.core.star.filter", core_filter_mod),
+        ("astrbot.core.star.filter.command", cmd_mod),
+    ):
+        sys.modules.setdefault(mod_name, mod_obj)
+
+
 def load_plugin_definition():
-    import astrbot.api  # noqa: F401
+    try:
+        import astrbot.api  # noqa: F401
+    except ModuleNotFoundError:
+        _install_astrbot_stubs()
 
     path = ROOT / "main.py"
     spec = importlib.util.spec_from_file_location("sandbox_agnew_behavior_test", path)
@@ -474,7 +682,7 @@ class AgNewBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 self.plugin._short_index["0001"] = copy.deepcopy(self.original)
                 self.plugin._short_index["0001"]["last_status"] = "completed"
                 client = _ClientStub(status=running)
-                self.plugin._client = lambda: client
+                self.plugin._client = lambda c=client: c
                 ok, message = await self.plugin._delete_session("0001")
                 self.assertTrue(ok, message)
                 self.assertEqual(client.cancelled, [])
@@ -582,7 +790,7 @@ class AgNewBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.plugin._file_polls = {}
                 client = _ClientStub()
-                self.plugin._client = lambda: client
+                self.plugin._client = lambda c=client: c
                 result = await self.plugin._sweep_sessions(reason="test")
                 self.assertEqual(result["deleted"], 0)
                 self.assertEqual(client.deleted, [])
@@ -633,6 +841,285 @@ class AgNewBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(params["reuse_task_ref"], "0001")
         self.assertEqual(params["prompt"], "正文 含空格")
         self.assertEqual(params["output_files"], "result.svg,result.png")
+
+    async def test_system_instruction_toggle_and_client_passthrough(self):
+        self.plugin.config["model"]["instruction_enabled"] = False
+        self.plugin.config["model"]["instruction"] = "你是助手"
+        self.assertEqual(self.plugin._system_instruction(), "")
+        real_client_off = self.module.AntigravitySandboxPlugin._client(self.plugin)
+        self.assertEqual(real_client_off.system_instruction, "")
+
+        self.plugin.config["model"]["instruction_enabled"] = True
+        self.assertEqual(self.plugin._system_instruction(), "你是助手")
+        real_client_on = self.module.AntigravitySandboxPlugin._client(self.plugin)
+        self.assertEqual(real_client_on.system_instruction, "你是助手")
+        payload = real_client_on.build_create_payload(
+            prompt="测试",
+            new_sandbox=True,
+            sandbox_id=None,
+            new_session=True,
+            previous_task_id=None,
+            sources=[],
+        )
+        self.assertEqual(payload["system_instruction"], "你是助手")
+
+    async def test_stop_task_cancels_polls_marks_cancelled_and_preserves_short(self):
+        self.plugin._short_index["0001"]["last_status"] = "in_progress"
+        self.plugin._pending_retrieve["0001"] = {
+            "task_id": "task-old",
+            "sandbox_id": "env-shared",
+            "due_at": "2026-10-01T01:00:00+08:00",
+        }
+        self.plugin._file_polls["0001"] = {
+            "task_id": "task-old",
+            "sandbox_id": "env-shared",
+            "result_path": "/workspace/old_result.md",
+        }
+        stub = _ClientStub(status="in_progress")
+        self.plugin._client = lambda: stub
+
+        with patch.object(self.module, "STOP_AUTO_RETRIEVE_SECONDS", 0.02):
+            ok, message = await self.plugin._stop_task("0001")
+            self.assertTrue(ok, message)
+            self.assertEqual(message, "已向远端沙盒发送取消命令,请使用agr查看目前状态")
+            self.assertEqual(stub.cancelled, ["task-old"])
+            self.assertNotIn("0001", self.plugin._file_polls)
+            self.assertIn("0001", self.plugin._pending_retrieve)
+            self.assertIn("0001", self.plugin._short_index)
+            stub.status = "cancelled"
+            bg_tasks = list(getattr(self.plugin, "_agget_tasks", set()))
+            self.assertTrue(bg_tasks)
+            await asyncio.gather(*bg_tasks)
+
+        self.assertNotIn("0001", self.plugin._pending_retrieve)
+        self.assertEqual(self.plugin._short_index["0001"]["last_status"], "cancelled")
+
+    async def test_trim_short_index_cleans_file_polls(self):
+        self.plugin._short_index["0001"] = dict(self.original)
+        self.plugin._file_polls["0001"] = {
+            "task_id": "task-old",
+            "sandbox_id": "env-shared",
+            "result_path": "/workspace/old_result.md",
+        }
+        for idx in range(2, self.module.SHORT_INDEX_LIMIT + 3):
+            short = f"{idx:04d}"
+            self.plugin._short_index[short] = {
+                "task_id": f"task-{idx}",
+                "sandbox_id": "env-shared",
+                "key": self.module._key_fingerprint("key-bound"),
+                "recorded_at": "2026-10-02T00:00:00+08:00",
+            }
+        self.plugin._trim_short_index()
+        self.assertNotIn("0001", self.plugin._short_index)
+        self.assertNotIn("0001", self.plugin._file_polls)
+
+    async def test_cancel_interaction_fallback_delete_uses_del_resp_error(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "POST" and str(request.url).endswith("/cancel"):
+                return httpx.Response(405, json={"error": {"message": "Method Not Allowed"}})
+            if request.method == "DELETE":
+                return httpx.Response(404, json={"error": {"message": "Interaction not found on DELETE"}})
+            raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+        transport = httpx.MockTransport(handler)
+        client = GeminiSandboxClient(api_keys=["key-1"])
+        orig_kwargs = client._client_kwargs
+        client._client_kwargs = lambda timeout, api_key=None: {
+            **orig_kwargs(timeout, api_key),
+            "transport": transport,
+        }
+        with self.assertRaises(GeminiClientError) as ctx:
+            await client.cancel_interaction("task-404", api_key="key-1")
+        self.assertEqual(ctx.exception.status_code, 404)
+        self.assertIn("Interaction not found on DELETE", str(ctx.exception))
+
+    async def test_agput_parse_upload_and_onebot_reply_extraction(self):
+        self.assertEqual(self.plugin._parse_agput_args("0001"), ("0001", ""))
+        self.assertEqual(
+            self.plugin._parse_agput_args("0001 sub/a.txt"), ("0001", "sub/a.txt")
+        )
+        self.assertEqual(
+            self.plugin._parse_agput_args("0001:sub/a.txt"), ("0001", "sub/a.txt")
+        )
+        self.assertEqual(
+            self.plugin._parse_agput_args("sub/a.txt"), ("", "sub/a.txt")
+        )
+
+        local_file = Path(self.temp.name) / "note.txt"
+        local_file.write_bytes(b"hello sandbox")
+        self.client.upload_environment_file = AsyncMock(
+            return_value={"name": "note.txt", "path": "workspace/note.txt"}
+        )
+        self.client.download_environment_file = AsyncMock(
+            return_value=b"hello sandbox"
+        )
+        ok, msg = await self.plugin._upload_files_to_sandbox(
+            "0001", [str(local_file)]
+        )
+        self.assertTrue(ok, msg)
+        self.assertIn("/workspace/note.txt", msg)
+        self.client.upload_environment_file.assert_awaited_once_with(
+            "env-shared",
+            "workspace/note.txt",
+            b"hello sandbox",
+            content_type="text/plain",
+            overwrite=True,
+            api_key="key-bound",
+        )
+        self.client.download_environment_file.assert_awaited_once_with(
+            "env-shared", "workspace/note.txt", api_key="key-bound"
+        )
+
+        calls: list[tuple[str, dict]] = []
+
+        async def call_action(action: str, **kwargs):
+            calls.append((action, kwargs))
+            if action == "get_msg":
+                return {
+                    "data": {
+                        "group_id": 98765,
+                        "message": [
+                            {
+                                "type": "file",
+                                "data": {
+                                    "file_id": "/fid-1",
+                                    "file_name": "report.pdf",
+                                },
+                            }
+                        ],
+                    }
+                }
+            if action == "get_group_file_url":
+                return {
+                    "data": {
+                        "url": "https://example.com/report.pdf",
+                        "file_name": "report.pdf",
+                    }
+                }
+            raise AssertionError(f"Unexpected action: {action}")
+
+        event = types.SimpleNamespace(
+            bot=types.SimpleNamespace(call_action=call_action),
+            get_group_id=lambda: "98765",
+            message_obj=types.SimpleNamespace(self_id="10001"),
+        )
+        reply_seg = self.module.Comp.Reply(id="555", chain=[])
+        extracted = await self.plugin._extract_reply_segments_via_onebot(
+            event, reply_seg
+        )
+        self.assertEqual([c[0] for c in calls], ["get_msg", "get_group_file_url"])
+        self.assertEqual(len(extracted), 1)
+        self.assertIsInstance(extracted[0], self.module.Comp.File)
+        self.assertEqual(extracted[0].name, "report.pdf")
+        self.assertEqual(extracted[0].url, "https://example.com/report.pdf")
+
+    async def test_aghelp_text_contains_new_commands_and_blank_line_separators(self):
+        help_text = self.module.AGHELP_TEXT
+        self.assertIn("/agput", help_text)
+        self.assertIn("/agstop", help_text)
+        self.assertNotIn("/agchat", help_text)
+        blocks = [b.strip() for b in help_text.split("\n\n\n") if b.strip()]
+        cmd_lines = [
+            line for line in help_text.splitlines() if line.startswith("/ag")
+        ]
+        self.assertEqual(len(blocks), len(cmd_lines))
+
+    async def test_silent_retrieve_and_continue_truncate_to_2000_without_sending_images(self):
+        self.plugin.config["receipt"] = {
+            "truncate_chars": 0,
+            "image_receipt": True,
+            "image_receipt_min_length": 10,
+            "auto_retrieve": False,
+            "file_status_poll": False,
+        }
+        self.plugin._send_receipt_image = AsyncMock()
+        mock_event = types.SimpleNamespace(
+            send=AsyncMock(),
+            unified_msg_origin="group:1",
+            get_sender_id=lambda: "user1",
+        )
+        long_output = "A" * 3500
+        self.plugin._get_interaction_bound = AsyncMock(
+            return_value={
+                "id": "task-old",
+                "status": "completed",
+                "output_text": long_output,
+            }
+        )
+
+        ret_reply = await self.plugin.handle_retrieve(
+            task_id="0001", event=mock_event
+        )
+        self.plugin._send_receipt_image.assert_not_awaited()
+        mock_event.send.assert_not_awaited()
+        self.assertIn("截断", ret_reply)
+        self.assertLessEqual(len(ret_reply), 2050)
+
+        self.plugin._short_index["0001"].pop("retrieved", None)
+        cont_reply = await self.plugin.handle_continue(
+            prompt="next step", task_id="0001", event=mock_event
+        )
+        self.plugin._send_receipt_image.assert_not_awaited()
+        mock_event.send.assert_not_awaited()
+        self.assertIn("【上一轮已自动取回】", cont_reply)
+        self.assertIn("截断", cont_reply)
+        self.assertLessEqual(len(cont_reply), 2050)
+
+    async def test_continue_allows_cancelled_status_both_cached_and_auto_retrieved(self):
+        self.plugin.config["receipt"] = {
+            "auto_retrieve": False,
+            "file_status_poll": False,
+            "image_receipt": False,
+        }
+        client = _AdoptClient(self)
+        self.plugin._client = lambda: client
+
+        # 1) 未取回、自动取回得到 cancelled：允许续接
+        self.plugin._short_index["0001"].pop("retrieved", None)
+        self.plugin._short_index["0001"]["last_status"] = "in_progress"
+        self.plugin._get_interaction_bound = AsyncMock(
+            return_value={
+                "id": "task-old",
+                "status": "cancelled",
+                "output_text": "partial",
+            }
+        )
+        receipt = await self.plugin._do_continue(
+            prompt="continue after cancel", task_id="0001"
+        )
+        self.assertTrue(receipt.ok, receipt.text)
+        self.assertFalse(receipt.continue_blocked)
+        self.assertTrue(receipt.auto_retrieved)
+        self.assertIn("已自动取回上一轮（cancelled）后提交续接。", receipt.text)
+
+        # 2) 已取回且缓存 last_status == cancelled：直接跳过自动取回并续接
+        self.plugin._short_index["0001"]["task_id"] = "task-old"
+        self.plugin._short_index["0001"]["retrieved"] = "1"
+        self.plugin._short_index["0001"]["last_status"] = "cancelled"
+        self.plugin._get_interaction_bound = AsyncMock(
+            side_effect=AssertionError("should not re-retrieve cached cancelled")
+        )
+        receipt2 = await self.plugin._do_continue(
+            prompt="continue cached cancel", task_id="0001"
+        )
+        self.assertTrue(receipt2.ok, receipt2.text)
+        self.assertFalse(receipt2.auto_retrieved)
+
+        # 3) in_progress 仍被拦截
+        self.plugin._short_index["0001"]["task_id"] = "task-old"
+        self.plugin._short_index["0001"].pop("retrieved", None)
+        self.plugin._get_interaction_bound = AsyncMock(
+            return_value={
+                "id": "task-old",
+                "status": "in_progress",
+                "output_text": "",
+            }
+        )
+        receipt3 = await self.plugin._do_continue(
+            prompt="should block", task_id="0001"
+        )
+        self.assertFalse(receipt3.ok)
+        self.assertTrue(receipt3.continue_blocked)
 
 
 class ImageRoutingTests(unittest.IsolatedAsyncioTestCase):

@@ -181,6 +181,7 @@ DEFAULT_KEEP_RECENT = 2
 DEFAULT_SESSION_IDLE_HOURS = 24
 DEFAULT_SESSION_KEEP_RECENT = 1
 AUTO_RETRIEVE_SECONDS = 60 * 60
+STOP_AUTO_RETRIEVE_SECONDS = 10
 AUTO_RETRIEVE_TICK_SECONDS = 30.0
 FILE_POLL_SECONDS = 60 * 60
 FILE_POLL_INTERVAL_SECONDS = 30.0
@@ -336,6 +337,8 @@ _FLAT_CONFIG_KEYS = (
     "sandbox_agent",
     "submit_background",
     "max_total_tokens",
+    "instruction_enabled",
+    "instruction",
     "image_receipt_min_length",
     "upload_render_image",
     "upload_webhook_url",
@@ -414,6 +417,8 @@ def grouped_config_from_flat(flat: dict[str, Any]) -> dict[str, Any]:
             "sandbox_agent": agent,
             "submit_background": _as_bool(_pick_flat(flat, "submit_background", True), True),
             "max_total_tokens": _pick_flat(flat, "max_total_tokens", 0),
+            "instruction_enabled": _as_bool(_pick_flat(flat, "instruction_enabled", False), False),
+            "instruction": _as_str(_pick_flat(flat, "instruction", "")),
         },
         "receipt": {
             "image_receipt": True,
@@ -966,8 +971,10 @@ def _tool_event(context: Any) -> Any:
     return event
 
 
+CONTINUE_ALLOWED_STATUSES = {"completed", "cancelled"}
+
 CONTINUE_GATE_HINT = (
-    "续接前若未取回会先自动取回上一轮并发到聊天；status 不是 completed 则只返回当前状态、不续接。"
+    "续接前若未取回会先自动取回上一轮并发到聊天；status 不是 completed 或 cancelled 则只返回当前状态、不续接。"
 )
 
 AGHELP_TEXT = (
@@ -978,12 +985,10 @@ AGHELP_TEXT = (
     "  例如：/ags png 查询今日新闻\n"
     "  可在本条消息附带图片/文件，或回复一条带图/文件的消息后再发送本指令。\n"
     "\n"
-    "/agnew <任务编号> [类型...] <任务文本>\n"
-    "  复用该任务的沙盒文件，新建独立会话和全新短号，不继承旧对话。\n"
-    "  使用原任务绑定的 Key；多个会话共享文件，删除沙盒会影响全部会话。\n"
     "\n"
     "/agretrieve 或 /agr <任务编号>\n"
     "  取回任务回执。确定会发图片回执时正文不截断；其余按配置字数截断。\n"
+    "\n"
     "\n"
     "/agcontinue 或 /agc <任务编号> [类型...] <任务文本>\n"
     "  在同一沙盒会话中续接任务。不写类型时默认 md。\n"
@@ -992,6 +997,7 @@ AGHELP_TEXT = (
     "  图片直接作为多模态输入发给 agent；其它文件写入沙盒 workspace 并回读校验。\n"
     "  若上一轮尚未取回会先自动取回。未完成任务无法续接。\n"
     "\n"
+    "\n"
     "/agnew <任务编号|sandbox_id> [类型...] <任务文本>\n"
     "  使用旧任务绑定的 Key，在原沙盒开启独立新会话并分配新短号。\n"
     "  共享文件，不继承旧对话；旧短号保留。可附带/引用图片，会直接发给 agent 看。\n"
@@ -999,23 +1005,37 @@ AGHELP_TEXT = (
     "  只在远端存在、本地没有会话的沙盒。会在该沙盒真实产生一次交互。\n"
     "  不要求旧任务 completed；受该 Key 的进行中任务上限约束。\n"
     "\n"
+    "\n"
+    "/agput 或 /agupload 或 /agup [任务编号] [目标路径]\n"
+    "  在 QQ 中回复某个文件/图片消息（或在本条消息附带文件/图片），上传到对应沙盒 /workspace/。\n"
+    "  只有一个沙盒时可省略任务编号。\n"
+    "\n"
+    "\n"
+    "/agstop <任务编号>\n"
+    "  停止某次提交的沙盒任务，取消后台轮询并于 10s 后自动后台取回记录状态。\n"
+    "\n"
+    "\n"
     "/agls <任务编号>\n"
     "  列出该短号沙盒 workspace 文件。\n"
+    "\n"
     "\n"
     "/agget <任务编号> <完整路径>\n"
     "  马上返回，文件在后台拉取，好了再发到聊天。大小上限在配置里，默认不限制。\n"
     "  进度反馈默认每 40MB 一次，文件小于该阈值时不发。可在配置里关闭或改阈值。\n"
     "  不设总超时。下载进度停了 10 分钟会中止，并建议改用图床或 WebUI。\n"
     "\n"
+    "\n"
     "/agenvlist 或 /agels\n"
     "  管理员：列出当前项目沙盒环境数量与占用。\n"
+    "\n"
     "\n"
     "/agenvcleanup 或 /agecl [all|短号]\n"
     "  管理员：回收沙盒。不带参数只扫本插件建过且已闲置的；\n"
     "  all 扫整个项目可回收环境；短号立即删除。\n"
     "\n"
+    "\n"
     "/aghelp\n"
-    "  查看本说明"
+    "  查看本说明\n"
 )
 
 
@@ -1075,9 +1095,7 @@ SUBMIT_TOOL_DESC = (
 RETRIEVE_TOOL_DESC = (
     "用提交或续接时返回的任务编号 查询 Antigravity 沙盒交互回执，"
     "获取会话状态、文本和步骤摘要。不要传内部长 ID。"
-    "仅当 status 为 completed、开启了图片回执且正文字数达到阈值时，插件会把回执渲染成图片直接发给用户；"
-    "其它状态或短文本发文本。"
-    "除非用户明确要求文字细节，不要在回复里重复回执全文。"
+    "工具侧为静默取回：仅将回执文本返回给 LLM（截至 2000 字），不会直接向聊天窗口发送图片。"
     "不会下载或解压环境快照。"
 )
 
@@ -1089,8 +1107,8 @@ CONTINUE_TOOL_DESC = (
     "图片附件作为多模态输入直接发送（inline base64），agent 可立即查看；"
     "其它文件用 Environments Files PUT 写入已有沙盒 workspace（写入后会回读校验字节数）。"
     "无后缀的附件按 .md 写入。写入失败仍继续续接。"
-    "若上一轮尚未取回，会先自动取回：status 为 completed、开启了图片回执且正文字数达标时把回执图片直接发给用户，否则发文本。"
-    "status 不是 completed 则只返回当前状态、不提交续接。"
+    "若上一轮尚未取回，会先静默自动取回并仅返回给 LLM（截至 2000 字），不直接发到聊天窗口。"
+    "status 不是 completed 或 cancelled 则只返回当前状态、不提交续接。"
     "不要传内部长 ID。短号不变，覆盖为最新一轮。"
 )
 
@@ -1595,13 +1613,14 @@ class AntigravitySandboxPlugin(Star):
         task_id: str,
         sandbox_id: str,
         due_at: datetime | None = None,
+        force: bool = False,
     ) -> None:
         short = _as_str(short)
         task_id = _as_str(task_id)
         sandbox_id = _as_str(sandbox_id)
         if not short or not task_id or not sandbox_id:
             return
-        if not self._auto_retrieve_enabled():
+        if not force and not self._auto_retrieve_enabled():
             return
         when = due_at or (_now() + timedelta(seconds=AUTO_RETRIEVE_SECONDS))
         self._pending_retrieve[short] = {
@@ -1618,6 +1637,18 @@ class AntigravitySandboxPlugin(Star):
         self._pending_retrieve.pop(short, None)
         self._save_pending_retrieve()
 
+    async def _stop_auto_retrieve_after_delay(
+        self, short: str, *, delay: float = STOP_AUTO_RETRIEVE_SECONDS
+    ) -> None:
+        try:
+            if delay > 0:
+                await asyncio.sleep(delay)
+            await self._auto_retrieve_one(short)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"取消任务后延迟自动取回 {short} 异常: {e}")
+
     async def _auto_retrieve_loop(self) -> None:
         try:
             while True:
@@ -1633,7 +1664,7 @@ class AntigravitySandboxPlugin(Star):
             raise
 
     async def _auto_retrieve_tick(self) -> float:
-        if not self._auto_retrieve_enabled():
+        if not self._auto_retrieve_enabled() and not self._pending_retrieve:
             return AUTO_RETRIEVE_TICK_SECONDS
         now = _now()
         due_shorts = []
@@ -1677,10 +1708,22 @@ class AntigravitySandboxPlugin(Star):
             logger.warning(f"自动取回 {short} 失败: {e}")
             return
         if receipt.ok:
+            if receipt.status:
+                self._set_short_status(short, receipt.status)
+                self._touch_sandbox(sandbox_id, status=receipt.status)
             logger.info(f"自动取回 {short} status={receipt.status or 'unknown'}")
         else:
             first_line = (receipt.text or "").split("\n", 1)[0]
-            logger.warning(f"自动取回 {short} 失败: {first_line}")
+            if (
+                "404" in first_line
+                or "not found" in first_line.lower()
+                or "not_found" in first_line.lower()
+            ):
+                self._set_short_status(short, "cancelled")
+                self._touch_sandbox(sandbox_id, status="cancelled")
+                logger.info(f"自动取回 {short} 远端已移除，记录 status=cancelled")
+            else:
+                logger.warning(f"自动取回 {short} 失败: {first_line}")
 
     def _file_poll_enabled(self) -> bool:
         return _as_bool(
@@ -2386,13 +2429,19 @@ class AntigravitySandboxPlugin(Star):
         keys = list(self._short_index.keys())
         drop = min(drop, len(keys))
         pending_changed = False
+        polls_changed = False
         for key in keys[:drop]:
             self._short_index.pop(key, None)
             if key in self._pending_retrieve:
                 self._pending_retrieve.pop(key, None)
                 pending_changed = True
+            if key in self._file_polls:
+                self._file_polls.pop(key, None)
+                polls_changed = True
         if pending_changed:
             self._save_pending_retrieve()
+        if polls_changed:
+            self._save_file_polls()
         self._save_short_index()
         logger.info(
             f"task_index.json 已满 {SHORT_INDEX_LIMIT} 条，丢弃最早 {drop} 条，剩余 {len(self._short_index)}"
@@ -2643,6 +2692,62 @@ class AntigravitySandboxPlugin(Star):
         note = "".join(f"（{n}）" for n in notes)
         return True, f"已删除会话 {short}{note}。"
 
+    async def _stop_task(self, ref: str) -> tuple[bool, str]:
+        """停止单次提交的沙盒任务，取消后台轮询并于 10s 后自动后台取回记录状态。"""
+        found = self._resolve_index_entry(ref)
+        if not found:
+            return False, "未找到该任务编号。请使用提交回执中的任务编号，例如 /agstop 0001"
+        short, item = found
+        task_id = _as_str(item.get("task_id"))
+        sandbox_id = _as_str(item.get("sandbox_id"))
+        if not task_id or not sandbox_id:
+            return False, "该任务缺少 task_id 或沙盒绑定。"
+        key = self._bound_key_of(item, task_id=task_id, sandbox_id=sandbox_id)
+        if not key or key not in self._configured_api_keys():
+            return False, "任务绑定的 API Key 不可用，请恢复对应配置。"
+        prev_status = _as_str(item.get("last_status")).lower() or "unknown"
+        self._cancel_auto_retrieve(short)
+        self._cancel_file_poll(short)
+        try:
+            await self._client().cancel_interaction(task_id, api_key=key)
+        except GeminiClientError as e:
+            if e.status_code == 404:
+                logger.info(f"停止任务 {short} 远端交互已不存在或已结束（404）")
+            else:
+                logger.warning(f"停止任务 {short} 远端失败: {e}")
+                return (
+                    False,
+                    f"停止任务 {short} 远端调用失败（{e}）。",
+                )
+        except Exception as e:
+            logger.error(f"停止任务 {short} 未预期错误: {type(e).__name__}: {e}")
+            return (
+                False,
+                f"停止任务 {short} 失败（内部错误），请查看后台日志。",
+            )
+        due_at = _now() + timedelta(seconds=STOP_AUTO_RETRIEVE_SECONDS)
+        self._schedule_auto_retrieve(
+            short,
+            task_id=task_id,
+            sandbox_id=sandbox_id,
+            due_at=due_at,
+            force=True,
+        )
+        task = asyncio.create_task(
+            self._stop_auto_retrieve_after_delay(
+                short, delay=STOP_AUTO_RETRIEVE_SECONDS
+            )
+        )
+        self._track_agget_task(task)
+        logger.info(
+            f"已向任务 {short} 发送取消命令（原状态={prev_status}，task_id={task_id}，sandbox={sandbox_id[:8]}…），"
+            f"将于 {STOP_AUTO_RETRIEVE_SECONDS}s 后自动后台取回记录状态"
+        )
+        return (
+            True,
+            "已向远端沙盒发送取消命令,请使用agr查看目前状态",
+        )
+
     async def _sweep_sessions(
         self, *, sandbox_id: str = "", reason: str = ""
     ) -> dict[str, int]:
@@ -2834,7 +2939,7 @@ class AntigravitySandboxPlugin(Star):
         item = self._short_index.get(_as_str(short)) or {}
         if _as_str(item.get("retrieved")).lower() not in {"1", "true", "yes"}:
             return False
-        return _as_str(item.get("last_status")).lower() == "completed"
+        return _as_str(item.get("last_status")).lower() in CONTINUE_ALLOWED_STATUSES
 
     def _record_short(
         self,
@@ -3117,7 +3222,7 @@ class AntigravitySandboxPlugin(Star):
             return (
                 f"任务编号: {short}\n"
                 f"status: {status}\n"
-                f"上一轮尚未 completed，已自动取回并中止续接。完成后再 /agcontinue {short} [类型...] <任务文本>"
+                f"上一轮尚未 completed 或 cancelled，已自动取回并中止续接。完成后再 /agcontinue {short} [类型...] <任务文本>"
             )
         if not receipt.ok:
             text = receipt.text or "提交失败。"
@@ -3143,7 +3248,8 @@ class AntigravitySandboxPlugin(Star):
         if receipt.image_count:
             lines.append(f"随任务直接发送图片: {receipt.image_count} 张（多模态输入）")
         if receipt.auto_retrieved:
-            lines.append("已自动取回上一轮（completed）后提交续接。")
+            pre_status = _as_str(getattr(receipt.pre_receipt, "status", "")) or "completed"
+            lines.append(f"已自动取回上一轮（{pre_status}）后提交续接。")
         if product:
             lines.append(product)
         if receipt.put_notes:
@@ -3163,17 +3269,9 @@ class AntigravitySandboxPlugin(Star):
         product = self._product_plain(receipt, for_llm=True, retrieve=False)
         product_suffix = f"\n{product}" if product else ""
         prefix = ""
-        if receipt.pre_image_sent:
-            prefix = "【上一轮已自动取回】回执图片已直接发送给用户，无需重复其全文。\n"
-            if receipt.pre_receipt is not None:
-                prev = self._product_plain(
-                    receipt.pre_receipt, for_llm=True, retrieve=True
-                )
-                if prev:
-                    prefix += prev + "\n"
-            prefix += "\n"
-        elif receipt.pre_retrieve_reply:
-            prefix = "【上一轮已自动取回】\n" + receipt.pre_retrieve_reply + "\n\n"
+        if receipt.pre_retrieve_reply:
+            clipped_pre = self._clip_llm_text(receipt.pre_retrieve_reply)
+            prefix = "【上一轮已自动取回】\n" + clipped_pre + "\n\n"
         if receipt.continue_blocked:
             short = self._public_task_short(receipt) or self._short_for_task(
                 receipt.task_id
@@ -3183,25 +3281,29 @@ class AntigravitySandboxPlugin(Star):
                 "【续接已中止】",
                 f"任务编号: {short}",
                 f"status: {status}",
-                "上一轮交互尚未 completed，已自动取回当前状态，未提交续接。",
-                "请等待 completed 后再调用 continue_sandbox_task。",
+                "上一轮交互尚未 completed 或 cancelled，已自动取回当前状态，未提交续接。",
+                "请等待 completed 或 cancelled 后再调用 continue_sandbox_task。",
             ]
             if not prefix:
                 output = (receipt.output or "").strip()
                 if output:
-                    clipped = output if len(output) <= 800 else output[:800] + "\n…(截断)"
+                    clipped = self._clip_llm_text(output)
                     lines.extend(["", "当前 output_text:", clipped])
-            return prefix + "\n".join(lines)
+            return self._clip_llm_text(prefix + "\n".join(lines))
         if not receipt.ok or not receipt.task_id:
             text = receipt.text or "提交失败。"
             if "回执超时" in text:
-                return prefix + "提交超时，未取得任务 id。详情见后台日志。" + product_suffix
+                return self._clip_llm_text(
+                    prefix + "提交超时，未取得任务 id。详情见后台日志。" + product_suffix
+                )
             if _is_retrieve_query_failure_text(text):
-                return prefix + text + product_suffix
+                return self._clip_llm_text(prefix + text + product_suffix)
             first = text.split("\n", 1)[0]
             if receipt.status:
-                return prefix + f"{first}\nstatus: {receipt.status}" + product_suffix
-            return prefix + first + product_suffix
+                return self._clip_llm_text(
+                    prefix + f"{first}\nstatus: {receipt.status}" + product_suffix
+                )
+            return self._clip_llm_text(prefix + first + product_suffix)
         short = self._public_task_short(receipt)
         lines = [
             "【Antigravity 沙盒任务已受理】",
@@ -3210,7 +3312,8 @@ class AntigravitySandboxPlugin(Star):
             f"挂载文件数: {receipt.source_count}",
         ]
         if receipt.auto_retrieved:
-            lines.append("已自动取回上一轮（completed）后提交续接。")
+            pre_status = _as_str(getattr(receipt.pre_receipt, "status", "")) or "completed"
+            lines.append(f"已自动取回上一轮（{pre_status}）后提交续接。")
         if product:
             lines.append(product)
         if receipt.put_notes:
@@ -3226,7 +3329,7 @@ class AntigravitySandboxPlugin(Star):
                 "只使用短号任务编号，不要向用户发送内部长 ID。",
             ]
         )
-        return prefix + "\n".join(lines)
+        return self._clip_llm_text(prefix + "\n".join(lines))
 
     def _truncate_chars(self) -> int:
         raw = self._setting(
@@ -3242,6 +3345,15 @@ class AntigravitySandboxPlugin(Star):
 
     def _clip_user_text(self, text: str, *, keep_full: bool) -> str:
         return clip_text(text, self._truncate_chars(), keep_full=keep_full)
+
+    def _clip_llm_text(self, text: str) -> str:
+        """LLM 工具侧静默取回固定截至 2000 字（若配置了更小的正整数则从其小）。"""
+        cfg_limit = self._truncate_chars()
+        if 0 < cfg_limit < DEFAULT_RECEIPT_TRUNCATE_CHARS:
+            limit = cfg_limit
+        else:
+            limit = DEFAULT_RECEIPT_TRUNCATE_CHARS
+        return clip_text(text, limit, keep_full=False)
 
     def _command_retrieve_reply(self, receipt: HandlerReceipt, *, keep_full: bool = False) -> str:
         if not receipt.ok:
@@ -3263,11 +3375,11 @@ class AntigravitySandboxPlugin(Star):
         if not receipt.ok:
             text = receipt.text or "取回失败。"
             if _is_retrieve_query_failure_text(text):
-                return text
-            return text.split("\n", 1)[0]
+                return self._clip_llm_text(text)
+            return self._clip_llm_text(text.split("\n", 1)[0])
         short = self._short_for_task(receipt.task_id) or "(未知)"
         output = (receipt.output or "").strip() or "(尚无 output_text)"
-        output = self._clip_user_text(output, keep_full=False)
+        output = self._clip_llm_text(output)
         lines = [
             "【Antigravity 沙盒任务回执】",
             f"任务编号: {short}",
@@ -3281,22 +3393,7 @@ class AntigravitySandboxPlugin(Star):
             lines.extend(["", product])
         if receipt.steps:
             lines.extend(["", "—— steps 摘要 ——", receipt.steps])
-        return "\n".join(lines)
-
-    def _llm_retrieve_brief(self, receipt: HandlerReceipt) -> str:
-        """回执图片已直接发给用户时，只给 LLM 简报，避免它再复述全文刷屏。"""
-        short = self._short_for_task(receipt.task_id) or "(未知)"
-        lines = [
-            "【Antigravity 沙盒任务回执】",
-            f"任务编号: {short}",
-            f"status: {receipt.status or 'unknown'}",
-            "回执已由插件渲染成图片并直接发送给用户。",
-            "除非用户明确要求文字细节，不要在回复中重复回执全文。",
-        ]
-        product = self._product_plain(receipt, for_llm=True, retrieve=True)
-        if product:
-            lines.extend(["", product])
-        return "\n".join(lines)
+        return self._clip_llm_text("\n".join(lines))
 
     def _log_command_receipt(self, tag: str, text: str) -> None:
         logger.info(f"{tag}\n{text}")
@@ -3322,6 +3419,115 @@ class AntigravitySandboxPlugin(Star):
         shutil.copy2(src_path, dest)
         return str(dest)
 
+    async def _extract_reply_segments_via_onebot(
+        self, event: Any, reply_seg: Any
+    ) -> list[Any]:
+        """当 OneBot 引用消息因缺少 group_id 等原因未能展开文件段时，通过 bot.call_action 补取。"""
+        reply_id = _as_str(getattr(reply_seg, "id", ""))
+        bot = getattr(event, "bot", None)
+        call_action = getattr(bot, "call_action", None)
+        if not callable(call_action):
+            api = getattr(bot, "api", None)
+            call_action = getattr(api, "call_action", None)
+        if not reply_id or not callable(call_action):
+            return []
+        routing: dict[str, Any] = {}
+        msg_obj = getattr(event, "message_obj", None)
+        self_id = getattr(msg_obj, "self_id", None)
+        if self_id:
+            routing["self_id"] = self_id
+        try:
+            msg_id_arg: int | str = int(reply_id) if reply_id.isdigit() else reply_id
+            raw = await call_action("get_msg", message_id=msg_id_arg, **routing)
+        except Exception as e:
+            logger.debug(f"补取引用消息 get_msg 失败: {e}")
+            return []
+        if isinstance(raw, dict) and isinstance(raw.get("data"), dict):
+            raw = raw["data"]
+        if not isinstance(raw, dict):
+            return []
+        raw_segs = raw.get("message")
+        if not isinstance(raw_segs, list):
+            return []
+        group_id = ""
+        group_getter = getattr(event, "get_group_id", None)
+        if callable(group_getter):
+            try:
+                group_id = _as_str(group_getter())
+            except Exception:
+                group_id = ""
+        if not group_id:
+            group_id = _as_str(raw.get("group_id"))
+        extracted: list[Any] = []
+        for item in raw_segs:
+            if not isinstance(item, dict):
+                continue
+            seg_type = _as_str(item.get("type")).lower()
+            data = item.get("data") if isinstance(item.get("data"), dict) else {}
+            if seg_type == "image":
+                url_or_file = _as_str(data.get("url") or data.get("file"))
+                if url_or_file:
+                    extracted.append(Comp.Image(file=url_or_file))
+            elif seg_type == "file":
+                fname = (
+                    _as_str(data.get("file_name"))
+                    or _as_str(data.get("name"))
+                    or _as_str(data.get("file"))
+                    or "file"
+                )
+                furl = _as_str(data.get("url"))
+                fpath = _as_str(data.get("path"))
+                file_id = _as_str(data.get("file_id"))
+                if not furl and file_id:
+                    try:
+                        if group_id:
+                            gid_arg: int | str = (
+                                int(group_id) if group_id.isdigit() else group_id
+                            )
+                            ret = await call_action(
+                                "get_group_file_url",
+                                group_id=gid_arg,
+                                file_id=file_id,
+                                **routing,
+                            )
+                        else:
+                            ret = await call_action(
+                                "get_private_file_url",
+                                file_id=file_id,
+                                **routing,
+                            )
+                        if isinstance(ret, dict) and isinstance(ret.get("data"), dict):
+                            ret = ret["data"]
+                        if isinstance(ret, dict):
+                            furl = _as_str(ret.get("url"))
+                            fname = (
+                                _as_str(ret.get("file_name"))
+                                or _as_str(ret.get("name"))
+                                or fname
+                            )
+                    except Exception as e:
+                        logger.debug(f"补取引用文件 URL 失败: {e}")
+                if not furl and not fpath and file_id:
+                    try:
+                        ret = await call_action("get_file", file_id=file_id, **routing)
+                        if isinstance(ret, dict) and isinstance(ret.get("data"), dict):
+                            ret = ret["data"]
+                        if isinstance(ret, dict):
+                            furl = _as_str(ret.get("url"))
+                            fpath = _as_str(ret.get("file")) or fpath
+                            fname = (
+                                _as_str(ret.get("file_name"))
+                                or _as_str(ret.get("name"))
+                                or fname
+                            )
+                    except Exception as e:
+                        logger.debug(f"补取引用文件 get_file 失败: {e}")
+                if furl and furl.startswith(("http://", "https://")):
+                    extracted.append(Comp.File(name=fname, url=furl))
+                elif fpath:
+                    extracted.append(Comp.File(name=fname, file=fpath))
+        return extracted
+
     async def _collect_event_file_paths(self, event: AstrMessageEvent) -> list[str]:
         # event 可能是不带 get_messages 的桩对象（测试/内部调用），按无附件处理。
         getter = getattr(event, "get_messages", None)
@@ -3330,7 +3536,16 @@ class AntigravitySandboxPlugin(Star):
         for seg in messages:
             segs.append(seg)
             if isinstance(seg, Comp.Reply):
-                chain = getattr(seg, "chain", None) or []
+                chain = list(getattr(seg, "chain", None) or [])
+                has_media = any(
+                    isinstance(c, (Comp.File, Comp.Image)) for c in chain
+                )
+                if not has_media:
+                    extra_segs = await self._extract_reply_segments_via_onebot(
+                        event, seg
+                    )
+                    if extra_segs:
+                        chain.extend(extra_segs)
                 if not chain:
                     # 引用消息没展开（框架 get_msg 失败时回退成空 chain），
                     # 被引用的图片因此不会进来。记一条日志，避免静默丢图。
@@ -3429,6 +3644,17 @@ class AntigravitySandboxPlugin(Star):
             )
         return images, others
 
+    def _instruction_enabled(self) -> bool:
+        return _as_bool(
+            self._setting("model", "instruction_enabled", "instruction_enabled", False),
+            False,
+        )
+
+    def _system_instruction(self) -> str:
+        if not self._instruction_enabled():
+            return ""
+        return _as_str(self._setting("model", "instruction", "instruction", ""))
+
     def _client(self) -> GeminiSandboxClient:
         try:
             max_tokens = int(self._setting("model", "max_total_tokens", "max_total_tokens", 0) or 0)
@@ -3447,6 +3673,7 @@ class AntigravitySandboxPlugin(Star):
             ),
             max_total_tokens=max_tokens,
             proxy=self._proxy_url(),
+            system_instruction=self._system_instruction(),
         )
 
     def _proxy_url(self) -> str:
@@ -3470,12 +3697,30 @@ class AntigravitySandboxPlugin(Star):
             or self._setting("receipt", "t2i_template", None, "")
         ).strip()
 
-    def _resolve_t2i_template(self) -> str:
+    def _get_context_config(self, umo: str | None = None) -> Any:
+        """获取 AstrBot 上下文配置（兼容 Star._get_context_config 移除后的版本）。"""
+        ctx = getattr(self, "context", None)
+        get_config = getattr(ctx, "get_config", None)
+        if not callable(get_config):
+            return None
+        try:
+            return get_config(umo) if umo is not None else get_config()
+        except TypeError:
+            try:
+                return get_config()
+            except Exception as e:
+                logger.debug(f"获取 AstrBot 上下文配置出错: {e}")
+                return None
+        except Exception as e:
+            logger.debug(f"获取 AstrBot 上下文配置出错: {e}")
+            return None
+
+    def _resolve_t2i_template(self, umo: str | None = None) -> str:
         """获取回执渲染使用的模板名称，留空则沿用 AstrBot 当前选中的模板。"""
         cfg_template = self._receipt_template()
         if cfg_template:
             return cfg_template
-        config_obj = self._get_context_config()
+        config_obj = self._get_context_config(umo)
         if hasattr(config_obj, "get"):
             try:
                 active = config_obj.get("t2i_active_template")
@@ -3485,9 +3730,9 @@ class AntigravitySandboxPlugin(Star):
                 logger.debug(f"获取 t2i_active_template 出错: {e}")
         return "base"
 
-    def _resolve_t2i_use_network(self) -> bool:
+    def _resolve_t2i_use_network(self, umo: str | None = None) -> bool:
         """获取是否使用网络渲染策略（跟随 AstrBot 全局 t2i_strategy 配置）。"""
-        config_obj = self._get_context_config()
+        config_obj = self._get_context_config(umo)
         if hasattr(config_obj, "get"):
             try:
                 strategy = config_obj.get("t2i_strategy", "remote")
@@ -3623,7 +3868,9 @@ class AntigravitySandboxPlugin(Star):
 
         return ""
 
-    async def _render_receipt_image(self, text: str) -> str:
+    async def _render_receipt_image(
+        self, text: str, *, umo: str | None = None
+    ) -> str:
         """html_renderer.render_t2i 把回执渲染成图片，返回本地路径；失败返回 ""。"""
         body = _as_str(text)
         if not body.strip():
@@ -3633,8 +3880,8 @@ class AntigravitySandboxPlugin(Star):
             return ""
 
         prepared_text = _t2i_hard_breaks(body)
-        template_name = self._resolve_t2i_template()
-        use_network = self._resolve_t2i_use_network()
+        template_name = self._resolve_t2i_template(umo)
+        use_network = self._resolve_t2i_use_network(umo)
 
         try:
             image_path = await self._do_render_t2i(
@@ -3650,12 +3897,15 @@ class AntigravitySandboxPlugin(Star):
         logger.warning("回执渲染图片失败或结果为空白，按纯文本发送")
         return ""
 
-    async def _attach_receipt_image(self, receipt: HandlerReceipt) -> None:
+    async def _attach_receipt_image(
+        self, receipt: HandlerReceipt, *, umo: str | None = None
+    ) -> None:
         """取回成功且达到字数阈值时把回执渲染成图片，直接保留本地图片路径。"""
         if not receipt.ok:
             return
         image_path = await self._render_receipt_image(
-            self._command_retrieve_reply(receipt, keep_full=True)
+            self._command_retrieve_reply(receipt, keep_full=True),
+            umo=umo,
         )
         if not image_path:
             return
@@ -4068,6 +4318,7 @@ class AntigravitySandboxPlugin(Star):
         previous_task_id: str = "",
         reuse_task_ref: str = "",
         auto_retrieved: bool = False,
+        auto_retrieved_status: str = "completed",
         stamped_names: list[str] | None = None,
         source_count: int = 0,
         marker_path: str = "",
@@ -4100,7 +4351,7 @@ class AntigravitySandboxPlugin(Star):
         if agent_warning:
             lines.append(agent_warning)
         if auto_retrieved:
-            lines.append("已自动取回上一轮（completed）后提交续接。")
+            lines.append(f"已自动取回上一轮（{auto_retrieved_status or 'completed'}）后提交续接。")
         if stamped_names:
             lines.append("上传文件名已加提交时间戳前缀: " + ", ".join(stamped_names))
         if source_count:
@@ -4145,29 +4396,19 @@ class AntigravitySandboxPlugin(Star):
         event: Any = None,
         **_kwargs: Any,
     ) -> str:
+        # 静默取回：LLM 侧通过工具续接时不渲染图片、不直接向聊天窗口发消息，
+        # 仅返回给 LLM（截至 2000 字）。
         receipt = await self._do_continue(
             prompt=prompt,
             task_id=task_id,
             sandbox_id=sandbox_id,
             output_files=output_files,
             file_paths=file_paths,
-            render_image=event is not None,
+            render_image=False,
             notify=_notify_from_event(event, "tool"),
         )
         self._log_command_receipt("【continue_sandbox_task 完整回执】", receipt.text)
-        if event is not None:
-            await self._maybe_send_pre_retrieve_image(event, receipt)
         return self._llm_ack(receipt)
-
-    async def _maybe_send_pre_retrieve_image(
-        self, event: Any, receipt: HandlerReceipt
-    ) -> None:
-        pre = receipt.pre_receipt
-        if pre is None or not pre.image_path:
-            return
-        tail = self._product_plain(pre, for_llm=False, retrieve=True)
-        if await self._send_receipt_image(event, pre.image_path, extra_text=tail):
-            receipt.pre_image_sent = True
 
     async def _put_continue_uploads(
         self,
@@ -4288,11 +4529,13 @@ class AntigravitySandboxPlugin(Star):
         pre_retrieve_reply = ""
         pre: HandlerReceipt | None = None
         if not self._short_retrieved_completed(gate_short):
+            pre_umo = _as_str(notify.get("umo")) if isinstance(notify, dict) else ""
             pre = await self._do_retrieve(
                 task_id=task_id,
                 sandbox_id=sandbox_id,
                 cancel_auto=True,
                 render_image=render_image,
+                umo=pre_umo or None,
             )
             if not pre.ok:
                 # Prefer the retrieve receipt itself when it is already the
@@ -4311,13 +4554,13 @@ class AntigravitySandboxPlugin(Star):
                 )
             pre_retrieve_reply = self._command_retrieve_reply(pre)
             status = _as_str(pre.status).lower() or "unknown"
-            if status != "completed":
+            if status not in CONTINUE_ALLOWED_STATUSES:
                 short_label = gate_short or self._short_for_task(pre.task_id) or "(未知)"
                 lines = [
                     "【续接已中止】",
                     f"任务编号: {short_label}",
                     f"status: {pre.status or 'unknown'}",
-                    "上一轮交互尚未 completed，已自动取回当前状态，未提交续接。",
+                    "上一轮交互尚未 completed 或 cancelled，已自动取回当前状态，未提交续接。",
                 ]
                 output = (pre.output or "").strip()
                 if output:
@@ -4535,6 +4778,7 @@ class AntigravitySandboxPlugin(Star):
             agent_warning=client.agent_warning,
             previous_task_id=task_id,
             auto_retrieved=auto_retrieved,
+            auto_retrieved_status=_as_str(getattr(pre, "status", "")) or "completed",
             stamped_names=stamped_names,
             marker_path=marker_path,
             expected_paths=expected_paths,
@@ -4572,22 +4816,16 @@ class AntigravitySandboxPlugin(Star):
         event: Any = None,
         **_kwargs: Any,
     ) -> str:
+        # 静默取回：LLM 侧通过工具取回时不渲染图片、不直接向聊天窗口发送图片，
+        # 仅将回执文本返回给 LLM（截至 2000 字）。
+        del event
         receipt = await self._do_retrieve(
             task_id=task_id,
             sandbox_id=sandbox_id,
-            render_image=event is not None,
+            render_image=False,
             cancel_file_poll=True,
         )
         self._log_command_receipt("【retrieve_sandbox_task 完整回执】", receipt.text)
-        image_sent = False
-        if receipt.ok and receipt.image_path and event is not None:
-            image_sent = await self._send_receipt_image(
-                event,
-                receipt.image_path,
-                extra_text=self._product_plain(receipt, for_llm=False, retrieve=True),
-            )
-        if image_sent:
-            return self._llm_retrieve_brief(receipt)
         return self._llm_retrieve_reply(receipt)
 
     async def _do_retrieve(
@@ -4598,6 +4836,7 @@ class AntigravitySandboxPlugin(Star):
         cancel_auto: bool = True,
         cancel_file_poll: bool = False,
         render_image: bool = False,
+        umo: str | None = None,
     ) -> HandlerReceipt:
         task_id = _as_str(task_id)
         sandbox_id = _as_str(sandbox_id)
@@ -4688,6 +4927,8 @@ class AntigravitySandboxPlugin(Star):
         if cancel_auto and short:
             self._cancel_auto_retrieve(short)
             self._mark_short_retrieved(short, status)
+        elif short:
+            self._set_short_status(short, status)
         # 问到 in_progress / queued 说明任务还在跑，.completed 轮询不能停。
         # 只有终态（完成、失败、取消等）才停，避免 /agr 查一次就把提醒掐掉。
         if cancel_file_poll and short and file_poll_should_stop(status):
@@ -4731,7 +4972,7 @@ class AntigravitySandboxPlugin(Star):
             output,
             self._image_receipt_min_length(),
         ):
-            await self._attach_receipt_image(receipt)
+            await self._attach_receipt_image(receipt, umo=umo)
         return receipt
 
     async def _get_interaction_bound(
@@ -4823,6 +5064,7 @@ class AntigravitySandboxPlugin(Star):
             sandbox_id=sandbox_id,
             render_image=True,
             cancel_file_poll=True,
+            umo=_as_str(getattr(event, "unified_msg_origin", "")) or None,
         )
         self._log_command_receipt("【agretrieve 完整回执】", receipt.text)
         if receipt.image_path and await self._send_receipt_image(
@@ -4892,7 +5134,10 @@ class AntigravitySandboxPlugin(Star):
             yield event.plain_result("用法: /agls <任务编号>")
             return
         table_text = await self._list_files_table_text(task_ref)
-        image_path = await self._render_receipt_image(table_text) if table_text else ""
+        umo = _as_str(getattr(event, "unified_msg_origin", "")) or None
+        image_path = (
+            await self._render_receipt_image(table_text, umo=umo) if table_text else ""
+        )
         if image_path:
             try:
                 await event.send(event.make_result().file_image(image_path))
@@ -4960,6 +5205,153 @@ class AntigravitySandboxPlugin(Star):
         task = asyncio.create_task(self._agget_pull_job(umo, short, name))
         self._track_agget_task(task)
         yield event.plain_result(f"开始拉取 {name}，完成后发到这里。")
+
+    def _parse_agput_args(self, raw: str) -> tuple[str, str]:
+        """解析 /agput [任务编号] [目标路径]。返回 (task_ref, dest_path)。"""
+        text = _as_str(raw).strip()
+        if not text:
+            return "", ""
+        if _DRIVE_PREFIX_RE.fullmatch(text[:2]) or text.startswith(("/", "\\")):
+            return "", text
+        if ":" in text:
+            head, _, tail = text.partition(":")
+            head = head.strip()
+            tail = tail.strip().lstrip("/")
+            if head.isdigit() or self._resolve_index_entry(head) is not None:
+                return head, tail
+        if " " in text:
+            head, _, tail = text.partition(" ")
+            head = head.strip()
+            tail = tail.strip()
+            if head.isdigit() or self._resolve_index_entry(head) is not None:
+                return head, tail
+        if text.isdigit() or self._resolve_index_entry(text) is not None:
+            return text, ""
+        return "", text
+
+    async def _upload_files_to_sandbox(
+        self,
+        task_ref: str,
+        file_list: list[str],
+        dest_arg: str = "",
+    ) -> tuple[bool, str]:
+        """将聊天/引用提取到的本地文件列表上传到指定沙盒 workspace。"""
+        short_or_ref = _as_str(task_ref) or self._single_latest_short_for_sandbox()
+        if not short_or_ref:
+            return (
+                False,
+                "用法: 在 QQ 中回复某个文件/图片后发送 /agput <任务编号> [目标路径]，例如 /agput 0001",
+            )
+        try:
+            short, _task_id, sandbox_id, key = self._resolve_file_target(short_or_ref)
+        except ValueError as e:
+            return False, str(e)
+        if not file_list:
+            return (
+                False,
+                f"未检测到要上传的文件或图片。请在 QQ 中回复一条包含文件的消息（或在本条消息附带文件）后发送 /agput {short}。",
+            )
+        client = self._client()
+        clean_dest = _as_str(dest_arg).strip().replace("\\", "/")
+        is_dir_dest = clean_dest.endswith("/") or len(file_list) > 1
+        max_bytes = 100 * 1024 * 1024
+        uploaded: list[str] = []
+        failed: list[str] = []
+        for local in file_list:
+            path = Path(str(local)).expanduser()
+            display = path.name or "upload.bin"
+            if not path.is_file() or not is_safe_local_file_path(path):
+                failed.append(f"{display}: 本地文件不可读或受安全限制")
+                continue
+            try:
+                size = path.stat().st_size
+                data = path.read_bytes()
+            except OSError as e:
+                logger.warning(f"/agput 读取本地文件失败 {display}: {e}")
+                failed.append(f"{display}: 读取本地文件失败")
+                continue
+            if size <= 0:
+                failed.append(f"{display}: 0 字节空文件，已跳过")
+                continue
+            if size > max_bytes:
+                failed.append(f"{display}: 超过 {max_bytes // (1024 * 1024)}MB 上限")
+                continue
+            try:
+                if not clean_dest or clean_dest in {"workspace", "."}:
+                    rel = workspace_download_path(display)
+                elif is_dir_dest:
+                    base_dir = workspace_download_path(clean_dest.rstrip("/"))
+                    rel = normalize_environment_file_path(f"{base_dir.rstrip('/')}/{display}")
+                else:
+                    rel = workspace_download_path(clean_dest)
+            except GeminiClientError as e:
+                failed.append(f"{display}: {e}")
+                continue
+            leaf = PurePosixPath(rel).name
+            if self._chat_pull_blocked({"path": rel, "name": leaf}):
+                failed.append(f"{display}: 禁止上传 .token 文件")
+                continue
+            mime = mimetypes.guess_type(leaf)[0] or "application/octet-stream"
+            try:
+                await client.upload_environment_file(
+                    sandbox_id,
+                    rel,
+                    data,
+                    content_type=mime,
+                    overwrite=True,
+                    api_key=key,
+                )
+            except Exception as e:
+                logger.warning(f"/agput 上传失败 {display}: {e}")
+                failed.append(f"{display}: 上传失败（{e}）")
+                continue
+            verified_note = ""
+            try:
+                stored = await client.download_environment_file(
+                    sandbox_id, rel, api_key=key
+                )
+                if len(stored) != size:
+                    logger.warning(
+                        f"/agput 回读字节数不一致 {rel}: 本地 {size} B / 服务端 {len(stored)} B"
+                    )
+                    failed.append(
+                        f"/{rel}: 写入后校验不一致（本地 {size} B / 服务端 {len(stored)} B），未生效"
+                    )
+                    continue
+            except Exception as e:
+                logger.warning(f"/agput 回读校验失败 {rel}: {e}")
+                verified_note = f"（已上传，回读校验跳过: {e}）"
+            uploaded.append(f"/{rel} ({_fmt_bytes(size)}){verified_note}")
+        if uploaded:
+            self._touch_sandbox(sandbox_id)
+        lines = [f"任务编号: {short}"]
+        if uploaded:
+            lines.append(f"已上传 {len(uploaded)} 个文件到沙盒工作区:")
+            lines.extend(uploaded)
+        if failed:
+            lines.append("上传失败:")
+            lines.extend(failed)
+        return bool(uploaded), "\n".join(lines)
+
+    @filter.command("agput", alias={"agupload", "agup"})
+    async def agput(self, event: AstrMessageEvent, rest: GreedyStr = ""):
+        """在 QQ 中回复某个文件/图片上传到对应沙盒工作区: /agput <任务编号> [目标路径]"""
+        task_ref, dest_arg = self._parse_agput_args(str(rest))
+        file_list = await self._collect_event_file_paths(event)
+        _ok, message = await self._upload_files_to_sandbox(
+            task_ref, file_list, dest_arg
+        )
+        yield event.plain_result(message)
+
+    @filter.command("agstop")
+    async def agstop(self, event: AstrMessageEvent, task_ref: str = ""):
+        """停止某次提交的沙盒任务: /agstop <任务编号>"""
+        task_ref = str(task_ref).strip()
+        if not task_ref:
+            yield event.plain_result("用法: /agstop <任务编号>")
+            return
+        _ok, message = await self._stop_task(task_ref)
+        yield event.plain_result(message)
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("agenvlist", alias={"agels"})
@@ -5167,8 +5559,12 @@ class AntigravitySandboxPlugin(Star):
         return directory / f"{uuid.uuid4().hex}{suffix}"
 
     def _track_agget_task(self, task: asyncio.Task[None]) -> None:
-        self._agget_tasks.add(task)
-        task.add_done_callback(self._agget_tasks.discard)
+        tasks = getattr(self, "_agget_tasks", None)
+        if not isinstance(tasks, set):
+            tasks = set()
+            self._agget_tasks = tasks
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
 
     async def _send_pull_notice(
         self,

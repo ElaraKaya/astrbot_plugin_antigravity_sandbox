@@ -1,5 +1,19 @@
 # 更新日志
 
+## 1.6.5 - 2026-10-21
+
+五项新能力：文件上传、任务停止，LLM 工具改静默取回，配置面板新增系统提示词，帮助文案每条指令后加换行。
+
+- **新增 `/agput`（别名 `/agupload`、`/agup`）**：在 QQ 中回复某个文件/图片消息，或在本条消息附带文件/图片，即可上传到对应沙盒 `/workspace/`。用法 `/agput [任务编号] [目标路径]`，只有一个沙盒时可省略编号；支持冒号与空格两种分隔写法，多个附件且目标为目录时批量写入。上传后回读校验字节数，不一致时如实告知未生效。单文件上限 100MB，拦截 `.token` 文件名。目标路径已存在时直接覆盖写入。
+- **修好 QQ 回复文件消息取不到附件的问题**：aiocqhttp 适配器在展开引用消息（`get_msg`）时，内层事件因缺少 `group_id` 会把 `file` 段解析成 `FRIEND_MESSAGE`，群文件引用因此被丢弃。插件改为在引用段没有可用媒体时，自己用 `event.bot.call_action` 补取 `get_msg`，再按群/私聊分别调 `get_group_file_url` / `get_private_file_url`（必要时再 `get_file`）拿到真实 URL 或本地路径，`/agc`、`/agnew`、`/agput` 共用这条补取链路。
+- **新增 `/agstop <任务编号>`**：停止某次提交的沙盒任务。先调官方 `POST /v1beta/interactions/{id}/cancel`，该端点在沙盒网关上返回 404/405/501 时，自动回退 `DELETE /v1beta/interactions/{id}`（实测 DELETE 对运行中的交互直接生效）。发送取消命令后回执「已向远端沙盒发送取消命令,请使用agr查看目前状态」，取消 `.completed` 完成标记轮询，并在 10 秒后后台自动取回任务并记录状态，同时**保留短号与沙盒绑定**，后续仍可用 `/agls`、`/agget`、`/agput`、`/agnew` 操作该沙盒里的文件。与「删除会话」不同：删除会连短号一起清掉，停止只终止任务。
+- **LLM 工具改为静默取回**：`retrieve_sandbox_task` 与 `continue_sandbox_task` 不再把回执渲染成图片、也不再直接发到聊天窗口，只把回执文本返回给 LLM，且统一截断到 2000 字。截断是硬上限：即使配置里把「回执截断字符数」设为 0（不截断）或大于 2000，工具侧仍按 2000 字截断；配置成 1~1999 时取较小值。续接触发的自动取回上一轮同样只回给 LLM，不再往聊天里补图。手动指令 `/agr`、`/agc` 的图片回执行为不变。工具描述同步说明新行为，避免模型误以为已经发给用户。
+- **配置面板新增系统提示词**：「接入与模型」分组下新增「启用系统提示词」（`instruction_enabled`，默认关）与「系统提示词 (instruction)」（`instruction`，默认空）。开启且内容非空时，作为 Interactions API 的 `system_instruction` 随提交/续接一起发送，用于定制沙盒智能体行为；默认不启用，不改变现有任务的下发内容。
+- **`/aghelp` 每条指令之间加空行**：指令块之间由单个换行改为空行分隔，顺带去掉原先重复出现的 `/agnew` 段落，并把 `/agput`、`/agstop` 写进帮助。
+- **修复 AstrBot 移除 `Star._get_context_config` 导致的图片渲染报错（2026-11-22 补丁，版本号不变）**：AstrBot PR #10306（commit `da4811a`）移除了基类私有助手 `Star._get_context_config`，导致 `/agretrieve`、`/agcontinue`、`/agls` 解析 T2I 模板与渲染策略时抛出 `AttributeError`。改为在插件内通过公共接口 `self.context.get_config(umo)` 读取会话/默认配置，并在 `/agr`、`/agc`、`/agls` 渲染链路透传 `umo`。
+- **允许 `cancelled` 状态续接（2026-11-23 补丁，版本号不变）**：将 `/agcontinue` / `continue_sandbox_task` 的上一轮可续接状态从仅 `completed` 放宽为 `completed` 或 `cancelled`（定义 `CONTINUE_ALLOWED_STATUSES`，同时覆盖已取回缓存判定 `_short_retrieved_completed` 与自动取回门禁），`in_progress` 等未终结状态仍按原规则拦截。
+- 测试：`test_regression` 与 `test_agnew` 全部通过，ruff 通过。真机仍需部署后冒烟验证 QQ 回复文件上传与 `/agstop` 的远端取消行为。
+
 ## 1.6.4 - 2026-10-09
 
 把 1.6.3beta1 到 beta12 收成正式版。相对 1.6.3：

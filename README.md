@@ -6,7 +6,7 @@ AstrBot 插件：用 Google **Antigravity** 托管智能体在云端沙盒里跑
 
 - 插件名：`astrbot_plugin_antigravity_sandbox`
 - 作者：珂夜
-- 版本：1.6.4
+- 版本：1.6.5
 - 需要 AstrBot `>=4.5.7,<5`
 
 ## 介绍
@@ -93,6 +93,8 @@ plugin i https://github.com/ElaraKaya/astrbot_plugin_antigravity_sandbox
 | 接入与模型 | `sandbox_agent` | 默认 `antigravity-preview-09-2026`。Google 发布新沙盒版本后只改这里，不要填 `gemini-*` 模型名 |
 | 接入与模型 | `submit_background` | 默认开启：提交后立刻回 ID，稍后取回 |
 | 接入与模型 | `max_in_progress_per_key` | 每个 Key 同时处于 `in_progress` 的任务上限，默认 4。新建任务优先给更空闲的 Key；额度相同则轮到上一把的下一把。续接不换 Key |
+| 接入与模型 | `instruction_enabled` | 启用系统提示词。默认关闭。开启后会将 `instruction` 作为 `system_instruction` 发送给 Antigravity 智能体 |
+| 接入与模型 | `instruction` | 系统提示词内容。默认为空；仅在开启「启用系统提示词」且内容非空时生效 |
 | 网络代理 | `proxy` | 插件访问 Gemini 的代理。留空直连。图床 Webhook 不走这里 |
 | 聊天拉取 | `max_mb` | `/agget` 的大小上限，单位 MB。默认 0，不限制。`/agget` 不设总超时，进度停 10 分钟会中止 |
 | 聊天拉取 | `tool_max_mb` | `get_sandbox_task` 的大小上限，单位 MB。默认 0，不限制。该工具固定 90 秒超时 |
@@ -121,7 +123,9 @@ plugin i https://github.com/ElaraKaya/astrbot_plugin_antigravity_sandbox
 | 沙盒环境回收 | `session_keep_recent` | 默认 1：每个沙盒至少保留的最近会话数，填 0 也按 1 处理 |
 | 沙盒环境回收 | `scope` | 建议保持 `tracked`（只删本插件建过的）。`all` 可能影响同一 Key 下其它工具 |
 
-运行时状态（短号索引、环境记录、自动取回队列）保存在 AstrBot 的 `data/plugin_data/astrbot_plugin_antigravity_sandbox/`。升级或重装插件不会覆盖这些数据。旧版本写在插件目录里的 `task_keys.json` / `task_index.json` / `env_meta.json` / `auto_retrieve.json` 会在启动时自动迁过去，并去掉明文 Key。
+运行时状态（短号索引、环境记录、自动取回队列、完成标记轮询、对话绑定）保存在 AstrBot 的 `data/plugin_data/astrbot_plugin_antigravity_sandbox/`。升级或重装插件不会覆盖这些数据。旧版本写在插件目录里的 `task_keys.json` / `task_index.json` / `env_meta.json` / `auto_retrieve.json` 会在启动时自动迁过去，并去掉明文 Key。
+
+「接入与模型」里的系统提示词默认关闭、内容默认空。开启后，插件会把这段文字作为 Interactions API 的 `system_instruction` 随每次提交/续接一起发送，用来定制沙盒智能体的行为口径（比如固定输出语言、报告结构）；关闭或留空时不会下发该字段，沙盒行为与之前完全一致。
 
 
 
@@ -136,6 +140,8 @@ plugin i https://github.com/ElaraKaya/astrbot_plugin_antigravity_sandbox
 | `/agretrieve` 或 `/agr` | 按任务编号取回执。确定会发图片回执时不截断，其余按 `truncate_chars` |
 | `/agcontinue` 或 `/agc` | 在选中会话里续跑，不换 Key、短号不变，不跳到同沙盒的另一独立会话。不写类型时默认 md。聊天里引用/附带的**图片**直接作为多模态输入发给 agent；其它文件 PUT 进已有沙盒并回读校验 |
 | `/agnew <任务编号\|sandbox_id> [类型...] <任务文本>` | 使用旧任务绑定的 Key，在原沙盒开启独立新会话，成功后分配新短号，旧短号不变。共享文件，不继承旧对话。聊天里引用/附带的图片直接发给 agent 看。也可直接传 sandbox_id 收养只在远端存在的沙盒 |
+| `/agput` 或 `/agupload` 或 `/agup` | 在 QQ 中回复某个文件/图片（或同条消息附带文件/图片），上传到对应沙盒 `/workspace/`。只有一个沙盒时可省略任务编号 |
+| `/agstop <任务编号>` | 停止某次提交的沙盒任务，并在 10 秒后后台自动取回记录状态 |
 | `/agls <任务编号>` | 列出该沙盒 workspace 文件，渲染成表格图片发送 |
 | `/agget <任务编号> <完整路径>` | 后台拉取文件，马上返回，好了再发到聊天。大小上限见配置，默认不限制。进度默认每 40MB 一次。不设总超时，进度停 10 分钟会中止 |
 | `/agenvlist` 或 `/agels` | 管理员：查看当前项目沙盒占用 |
@@ -182,13 +188,31 @@ plugin i https://github.com/ElaraKaya/astrbot_plugin_antigravity_sandbox
 
 `/agget` 会先回一句「开始拉取」，再在后台看列表里的 `size_bytes` 和 HEAD 的 Content-Length，对照「/agget 大小上限」（默认不限制）后流式下载。进度反馈开启时，每跨过一次阈值（默认 40MB）发一条进度；文件小于该阈值时不发。不设总超时。连续 10 分钟没有新的下载数据会中止，并建议改用图床或 WebUI。沙盒网络不一定能通。临时文件会定时清理。`get_sandbox_task` 用另一套「工具拉取大小上限」，并在 90 秒时中止。
 
+### 上传文件到沙盒
+
+`/agput`（别名 `/agupload`、`/agup`）把 QQ 里的文件送进沙盒工作区。在 QQ 中**回复某个文件/图片消息**，或在本条消息**附带文件/图片**，然后发送指令：
+
+```text
+/agput 0001                        # 上传到 0001 沙盒的 /workspace/<原文件名>
+/agput 0001 data/input.csv          # 上传到 /workspace/data/input.csv
+/agput                             # 只有一个沙盒时可省略编号
+```
+
+也可以用冒号写法 `/agput 0001:data/input.csv`。一次回复多个附件、且目标写成目录（结尾带 `/`）时，会逐个写进该目录。上传使用任务绑定的 Key，写入后立即回读比对字节数，不一致时回执如实说明未生效，不会把空文件当成功。单文件上限 100MB，`.token` 结尾的文件名一律拒绝。
+
+### 停止任务
+
+`/agstop <任务编号>` 停止某次提交的沙盒任务。插件先调官方 `POST /v1beta/interactions/{id}/cancel`，该端点在沙盒网关上返回 404/405/501 时，自动回退 `DELETE /v1beta/interactions/{id}`（真机实测 DELETE 对运行中的交互直接生效）。
+
+发送取消命令后插件立即回执「已向远端沙盒发送取消命令,请使用agr查看目前状态」，取消 `.completed` 完成标记轮询，并在 10 秒后后台自动取回一次任务以记录最新状态。同时**保留短号与沙盒绑定**——后续仍能用 `/agls`、`/agget`、`/agput`、`/agnew` 操作这个沙盒里的文件。想连短号一起清掉请改用 WebUI 的「删除会话」或 `/agecl <短号>`。
+
 ### 给大模型用的工具
 
 插件会注册五个工具，对话里直接说「去沙盒做某某事」即可：
 
 - `submit_sandbox_task`：提交任务。优先用更空闲的 Key；进行中数量一样则换到上一把的下一把
-- `retrieve_sandbox_task`：按短号取回。确定会发图片回执时插件直接把图片发给用户，工具只回简报
-- `continue_sandbox_task`：同沙盒续跑，不换 Key。不写产出文件时默认 `result.md`。附件 PUT 进 workspace，不走 interaction sources
+- `retrieve_sandbox_task`：按短号静默取回，仅将回执文本返回给 LLM（截至 2000 字），不直接向聊天窗口发图
+- `continue_sandbox_task`：同沙盒续跑，不换 Key。若上一轮未取回则先静默自动取回并仅返回给 LLM（截至 2000 字）。附件 PUT 进 workspace，不走 interaction sources
 - `list_sandbox_task`：列出 workspace 文件
 - `get_sandbox_task`：拉取单个文件。沙盒网络存疑，不一定能成功。大小上限见「工具拉取大小上限」，默认不限制；超过上限或 90 秒会中止
 
@@ -210,6 +234,14 @@ Project environment storage quota exceeded
 `/agenvcleanup 0002`：按短号立即删除对应沙盒，不受 TTL / 最近保留限制。
 
 ## 更新日志
+
+**1.6.5**：新增文件上传、任务停止指令，LLM 工具改为静默取回，配置面板新增系统提示词。详见 [CHANGELOG.md](CHANGELOG.md)。
+
+- `/agput`（别名 `/agupload`、`/agup`）：在 QQ 中回复某个文件/图片消息（或同条消息附带文件），上传到对应沙盒 `/workspace/`，带回读校验。只有一个沙盒时可省略任务编号。顺手修了 aiocqhttp 引用消息因内层缺 `group_id` 而丢文件段的问题，改由 `get_msg` + `get_group_file_url` 补取。
+- `/agstop <任务编号>`：停止某次提交的沙盒任务。走官方 `POST /v1beta/interactions/{id}/cancel`，网关返回 404/405/501 时回退 `DELETE /v1beta/interactions/{id}`。发送取消命令后回执提示使用 `agr` 查看状态，并在 10 秒后后台自动取回记录状态；保留短号与沙盒绑定，后续仍能 `/agls`、`/agget`、`/agput`、`/agnew`。
+- LLM 工具静默取回：`retrieve_sandbox_task` 与 `continue_sandbox_task` 不再把回执图片直接发到聊天，只把回执文本返回给 LLM，并统一截断到 2000 字（即使 `truncate_chars` 配成 0 或更大）。
+- 配置面板「接入与模型」新增系统提示词开关与输入框（`instruction_enabled` 默认关、`instruction` 默认空）。开启后作为 Interactions API 的 `system_instruction` 发送，定制沙盒智能体行为。
+- `/aghelp` 每条指令之间加空行，便于 QQ 里阅读。
 
 **1.6.4**：收拢 1.6.3beta1 到 beta12。完成标记轮询、图床凭据改由出站代理注入、沙盒文件 resumable 写入、图片改走多模态 input、`/agget` 后台拉取、`/agnew` 独立会话、WebUI 按沙盒分组，以及删除会话不再看状态。详见 [CHANGELOG.md](CHANGELOG.md)。
 

@@ -13,9 +13,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-import httpx  # noqa: E402
+import httpx
 
-from gemini_client import (  # noqa: E402
+from gemini_client import (
     AGGET_STALL_SECONDS,
     CHAT_PULL_TIMEOUT_SECONDS,
     CONTINUE_PUT_MAX_BYTES,
@@ -449,16 +449,15 @@ class PolicyTests(unittest.TestCase):
         # 2026-10-07 实测：environment_id + sources 一律 400 invalid_request
         client = GeminiSandboxClient(api_keys=["k"])
         for new_session in (True, False):
-            with self.subTest(new_session=new_session):
-                with self.assertRaises(GeminiClientError):
-                    client.build_create_payload(
-                        prompt="复用",
-                        new_sandbox=False,
-                        sandbox_id="env",
-                        new_session=new_session,
-                        previous_task_id="prev" if not new_session else None,
-                        sources=[{"type": "inline", "target": "/workspace/a.md", "content": "x"}],
-                    )
+            with self.subTest(new_session=new_session), self.assertRaises(GeminiClientError):
+                client.build_create_payload(
+                    prompt="复用",
+                    new_sandbox=False,
+                    sandbox_id="env",
+                    new_session=new_session,
+                    previous_task_id="prev" if not new_session else None,
+                    sources=[{"type": "inline", "target": "/workspace/a.md", "content": "x"}],
+                )
 
     def test_background_payload_carries_store_true(self):
         client = GeminiSandboxClient(api_keys=["k"])
@@ -486,6 +485,87 @@ class PolicyTests(unittest.TestCase):
         )
         self.assertNotIn("background", sync)
         self.assertNotIn("store", sync)
+
+    def test_system_instruction_schema_and_payload(self):
+        schema = json.loads((ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
+        model_items = schema["model"]["items"]
+        self.assertIn("instruction_enabled", model_items)
+        self.assertIs(model_items["instruction_enabled"]["default"], False)
+        self.assertIn("instruction", model_items)
+        self.assertEqual(model_items["instruction"]["default"], "")
+
+        with_inst = GeminiSandboxClient(
+            api_keys=["k"], system_instruction="Be concise"
+        ).build_create_payload(
+            prompt="hi",
+            new_sandbox=True,
+            sandbox_id=None,
+            new_session=True,
+            previous_task_id=None,
+            sources=None,
+        )
+        self.assertEqual(with_inst["system_instruction"], "Be concise")
+
+        without_inst = GeminiSandboxClient(
+            api_keys=["k"], system_instruction="   "
+        ).build_create_payload(
+            prompt="hi",
+            new_sandbox=True,
+            sandbox_id=None,
+            new_session=True,
+            previous_task_id=None,
+            sources=None,
+        )
+        self.assertNotIn("system_instruction", without_inst)
+
+    def test_cancel_interaction_posts_cancel_and_falls_back_to_delete(self):
+        from urllib.parse import quote
+
+        seen: list[httpx.Request] = []
+        client = ProbeClient(
+            httpx.MockTransport(
+                lambda request: (
+                    seen.append(request),
+                    httpx.Response(200, json={"id": "task-9", "status": "cancelled"}),
+                )[1]
+            ),
+            api_keys=["first-key", "assigned-key"],
+        )
+        res = _run(client.cancel_interaction("task-9", api_key="assigned-key"))
+        self.assertEqual(res["status"], "cancelled")
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0].method, "POST")
+        self.assertEqual(
+            str(seen[0].url),
+            f"{GEMINI_INTERACTIONS_URL}/{quote('task-9', safe='')}/cancel",
+        )
+        self.assertEqual(seen[0].headers["x-goog-api-key"], "assigned-key")
+
+        for fallback_code in (404, 405):
+            with self.subTest(fallback_code=fallback_code):
+                seen_fb: list[httpx.Request] = []
+
+                def handler(
+                    request: httpx.Request,
+                    code=fallback_code,
+                    sink=seen_fb,
+                ) -> httpx.Response:
+                    sink.append(request)
+                    if request.method == "POST":
+                        return httpx.Response(code, json={"error": {"message": "not supported"}})
+                    return httpx.Response(204)
+
+                fb_client = ProbeClient(
+                    httpx.MockTransport(handler),
+                    api_keys=["assigned-key"],
+                )
+                fb_res = _run(fb_client.cancel_interaction("task-9", api_key="assigned-key"))
+                self.assertEqual(fb_res["status"], "cancelled")
+                self.assertEqual([r.method for r in seen_fb], ["POST", "DELETE"])
+                self.assertEqual(
+                    str(seen_fb[1].url),
+                    f"{GEMINI_INTERACTIONS_URL}/{quote('task-9', safe='')}",
+                )
 
     def test_retrieve_get_timeout_is_short_and_retries_once(self):
         self.assertEqual(RETRIEVE_GET_TIMEOUT, 7.0)
@@ -518,7 +598,9 @@ class PolicyTests(unittest.TestCase):
         for payload in ({"id": "other", "status": "completed"}, {"id": "task-9"}):
             with self.subTest(payload=payload):
                 client = ProbeClient(
-                    httpx.MockTransport(lambda request: httpx.Response(200, json=payload)),
+                    httpx.MockTransport(
+                        lambda request, p=payload: httpx.Response(200, json=p)
+                    ),
                     api_keys=["k"],
                 )
                 with self.assertRaises(GeminiClientError):
@@ -552,9 +634,9 @@ class PolicyTests(unittest.TestCase):
                 seen: list[httpx.Request] = []
                 client = ProbeClient(
                     httpx.MockTransport(
-                        lambda request: (
-                            seen.append(request),
-                            httpx.Response(code, json={"error": {"message": "nope"}}),
+                        lambda request, c=code, s=seen: (
+                            s.append(request),
+                            httpx.Response(c, json={"error": {"message": "nope"}}),
                         )[1]
                     ),
                     api_keys=["first-key", "assigned-key"],
@@ -568,9 +650,8 @@ class PolicyTests(unittest.TestCase):
     def test_delete_interaction_rejects_bad_id_and_missing_key_without_request(self):
         client = ProbeClient(httpx.MockTransport(lambda request: httpx.Response(204)), api_keys=[])
         for bad in ("", "  ", "a../b", "a\x00b"):
-            with self.subTest(bad=bad):
-                with self.assertRaises(GeminiClientError):
-                    _run(client.delete_interaction(bad))
+            with self.subTest(bad=bad), self.assertRaises(GeminiClientError):
+                _run(client.delete_interaction(bad))
         with self.assertRaises(GeminiClientError):
             _run(client.delete_interaction("task-9"))
 
@@ -608,7 +689,9 @@ class HttpTests(unittest.TestCase):
                 with self.subTest(field=field, value=value):
                     expected = {field: value}
                     client = ProbeClient(
-                        httpx.MockTransport(lambda request: httpx.Response(200, json=expected)),
+                        httpx.MockTransport(
+                            lambda request, exp=expected: httpx.Response(200, json=exp)
+                        ),
                         api_keys=["k"],
                     )
                     self.assertEqual(_run(client.get_environment("env-existing")), expected)
@@ -618,9 +701,11 @@ class HttpTests(unittest.TestCase):
             with self.subTest(status=status):
                 seen: list[str] = []
 
-                def handler(request: httpx.Request) -> httpx.Response:
-                    seen.append(request.headers["x-goog-api-key"])
-                    return httpx.Response(status, json={"error": {"message": "not found"}})
+                def handler(
+                    request: httpx.Request, st=status, s=seen
+                ) -> httpx.Response:
+                    s.append(request.headers["x-goog-api-key"])
+                    return httpx.Response(st, json={"error": {"message": "not found"}})
 
                 client = ProbeClient(httpx.MockTransport(handler), api_keys=["first", "assigned"])
                 with self.assertRaises(GeminiClientError) as ctx:
@@ -634,9 +719,11 @@ class HttpTests(unittest.TestCase):
             with self.subTest(error_type=error_type):
                 seen: list[httpx.Request] = []
 
-                def handler(request: httpx.Request) -> httpx.Response:
-                    seen.append(request)
-                    raise error_type("mock failure", request=request)
+                def handler(
+                    request: httpx.Request, et=error_type, s=seen
+                ) -> httpx.Response:
+                    s.append(request)
+                    raise et("mock failure", request=request)
 
                 client = ProbeClient(httpx.MockTransport(handler), api_keys=["first", "assigned"])
                 with self.assertRaises(GeminiClientError) as ctx:
@@ -663,7 +750,9 @@ class HttpTests(unittest.TestCase):
             with self.subTest(payload=payload):
                 client = ProbeClient(
                     httpx.MockTransport(
-                        lambda request: httpx.Response(200, content=json.dumps(payload).encode())
+                        lambda request, p=payload: httpx.Response(
+                            200, content=json.dumps(p).encode()
+                        )
                     ),
                     api_keys=["k"],
                 )
@@ -688,9 +777,8 @@ class HttpTests(unittest.TestCase):
 
         client = ProbeClient(httpx.MockTransport(handler), api_keys=["k"])
         for env_id in ("", "  ", "environments/", "../env", "env..id", "env\x00id"):
-            with self.subTest(env_id=env_id):
-                with self.assertRaises(GeminiClientError):
-                    _run(client.get_environment(env_id, api_key="k"))
+            with self.subTest(env_id=env_id), self.assertRaises(GeminiClientError):
+                _run(client.get_environment(env_id, api_key="k"))
         unconfigured = ProbeClient(httpx.MockTransport(handler))
         with self.assertRaises(GeminiClientError):
             _run(unconfigured.get_environment("env-existing", api_key="k"))
@@ -977,6 +1065,9 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(commands["agcontinue"], {"agc"})
         self.assertEqual(commands["agenvlist"], {"agels"})
         self.assertEqual(commands["agenvcleanup"], {"agecl"})
+        self.assertEqual(commands["agput"], {"agupload", "agup"})
+        self.assertNotIn("agchat", commands)
+        self.assertIn("agstop", commands)
         self.assertIn("agls", commands)
         self.assertIn("agget", commands)
         self.assertEqual(
@@ -989,6 +1080,23 @@ class SourceTests(unittest.TestCase):
                 "get_sandbox_task",
             },
         )
+
+    def test_aghelp_text_includes_new_commands_and_blank_line_separators(self):
+        tree = ast.parse(MAIN.read_text(encoding="utf-8"))
+        aghelp_val = ""
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id == "AGHELP_TEXT":
+                        aghelp_val = ast.literal_eval(node.value)
+        self.assertTrue(aghelp_val)
+        self.assertIn("/agput", aghelp_val)
+        self.assertIn("/agstop", aghelp_val)
+        self.assertNotIn("/agchat", aghelp_val)
+        cmd_lines = [line for line in aghelp_val.splitlines() if line.startswith("/ag")]
+        self.assertGreaterEqual(len(cmd_lines), 9)
+        blocks = [b.strip() for b in aghelp_val.split("\n\n\n") if b.strip()]
+        self.assertEqual(len(blocks), len(cmd_lines))
 
     def test_chat_pull_does_not_share_ui_semaphore(self):
         tree = ast.parse(MAIN.read_text(encoding="utf-8"))
@@ -1270,7 +1378,7 @@ class CredentialTests(unittest.TestCase):
                     raise httpx.TimeoutException(self.SENTINEL_TOKEN)
                 result = cases[kind](request)
                 if not isinstance(result, httpx.Response):
-                    raise AssertionError(kind)
+                    raise TypeError(kind)
                 return result
 
             client = ProbeClient(httpx.MockTransport(handler), api_keys=["other-key"])
@@ -1421,7 +1529,7 @@ class AgGetParseTests(unittest.TestCase):
 
         prefix, statements = cls._parse_statements()
         namespace: dict = {"re": _re}
-        exec(prefix, namespace)
+        exec(prefix, namespace)  # noqa: S102
         body = _textwrap.dedent("\n".join(statements))
         indented = "\n".join(
             f"    {line}" if line.strip() else "" for line in body.splitlines()
@@ -1431,7 +1539,7 @@ class AgGetParseTests(unittest.TestCase):
             f"{indented}\n"
             "    return task_ref, name\n"
         )
-        exec(wrapper, namespace)
+        exec(wrapper, namespace)  # noqa: S102
         cls._real_parse = staticmethod(namespace["parse"])
 
     @classmethod
@@ -1505,7 +1613,7 @@ class ReceiptFormatTests(unittest.TestCase):
                 if segment:
                     chunks.append(segment)
         namespace: dict = {}
-        exec(
+        exec(  # noqa: S102
             "from typing import Any\nfrom urllib.parse import urlsplit, urlunsplit\n"
             "from datetime import datetime\n\n"
             "RUNNING_STATUS = frozenset({'in_progress', 'queued'})\n"
@@ -1629,7 +1737,7 @@ class LatestRoundTests(unittest.TestCase):
                 if segment:
                     chunks.append(segment)
         namespace: dict = {}
-        exec(
+        exec(  # noqa: S102
             "import re\n"
             "from datetime import datetime\n"
             "SHORT_ID_WIDTH = 4\n"
@@ -1701,7 +1809,7 @@ class LatestRoundTests(unittest.TestCase):
                         segment = ast.get_source_segment(text, child) or ""
         self.assertTrue(segment)
         namespace: dict = {"_as_str": lambda value: "" if value is None else str(value).strip()}
-        exec(textwrap.dedent(segment), namespace)
+        exec(textwrap.dedent(segment), namespace)  # noqa: S102
         record = namespace["_record_short"]
 
         class Box:
@@ -1787,7 +1895,7 @@ class CompletedNotifyOriginTests(unittest.TestCase):
                 str(v).strip().lower() in {"1", "true", "yes", "on"} if v is not None else d
             ),
         }
-        exec("\n\n".join(segments), namespace)
+        exec("\n\n".join(segments), namespace)  # noqa: S102
         return namespace["_completed_notify_enabled_for"]
 
     def _stub(self, **probe):
