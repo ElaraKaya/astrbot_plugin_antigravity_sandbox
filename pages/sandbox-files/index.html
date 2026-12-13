@@ -1199,6 +1199,13 @@
             finish(new Error("进度连接中断"));
           }
         },
+        onClose() {
+          if (x._finishPull && !x._sseFinal) {
+            const finish = x._finishPull;
+            x._finishPull = null;
+            finish(new Error("进度连接已关闭"));
+          }
+        },
       }, { job_id: jobId });
       const finalData = await done;
       if (x.cancelled) throw Object.assign(new Error("cancelled"), { code: "CANCELLED" });
@@ -1464,7 +1471,7 @@
     async function waitForBridge(timeoutMs) {
       const deadline = Date.now() + (timeoutMs || 8000);
       while (Date.now() < deadline) {
-        const bridge = window.AstrBotPluginPage;
+        const bridge = window.AstrBotPluginView || window.AstrBotPluginPage;
         if (bridge && typeof bridge.ready === "function") return bridge;
         await new Promise((r) => setTimeout(r, 40));
       }

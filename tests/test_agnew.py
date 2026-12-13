@@ -170,6 +170,18 @@ def _install_astrbot_stubs() -> None:
         def __init__(self, chain=None):
             self.chain = list(chain or [])
 
+        def message(self, text: str):
+            self.chain.append(Plain(text))
+            return self
+
+        def at(self, name: str, qq: str | int):
+            self.chain.append(At(qq=str(qq), name=name))
+            return self
+
+        def file_image(self, path: str):
+            self.chain.append(Image.fromFileSystem(path))
+            return self
+
     class AstrMessageEvent:
         pass
 
@@ -195,6 +207,10 @@ def _install_astrbot_stubs() -> None:
             self.file = file
             self.url = url or file
 
+        @classmethod
+        def fromFileSystem(cls, path: str):
+            return cls(file=path)
+
         async def convert_to_file_path(self) -> str:
             return self.file
 
@@ -213,8 +229,9 @@ def _install_astrbot_stubs() -> None:
             self.chain = list(chain or [])
 
     class At:
-        def __init__(self, qq: str = "", **kwargs):
+        def __init__(self, qq: str = "", name: str = "", **kwargs):
             self.qq = qq
+            self.name = name
 
     class ContextWrapper:
         def __class_getitem__(cls, item):
@@ -1120,6 +1137,238 @@ class AgNewBehaviorTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(receipt3.ok)
         self.assertTrue(receipt3.continue_blocked)
+
+    async def test_upstream_cancel_check_notifies_non_agstop_cancelled_and_skips_agstop(self):
+        sent: list[tuple[str, object]] = []
+
+        async def send_message(umo, chain):
+            sent.append((umo, chain))
+
+        self.plugin.context = types.SimpleNamespace(send_message=send_message)
+        self.plugin.config["receipt"] = {
+            "auto_retrieve": True,
+            "file_status_poll": True,
+            "poll_mode": "file",
+            "upstream_cancel_check": True,
+        }
+        notify = {
+            "umo": "aiocqhttp:GroupMessage:12345",
+            "sender_id": "424242",
+            "sender_name": "Alice",
+            "origin": "command",
+        }
+
+        # 1) 非 /agstop 取消的 cancelled -> @ 提交人提示疑似被上游取消，并清理轮询
+        self.plugin._short_index["0001"]["last_status"] = "in_progress"
+        self.plugin._short_index["0001"].pop("retrieved", None)
+        self.plugin._file_polls["0001"] = {
+            "task_id": "task-old",
+            "sandbox_id": "env-shared",
+            "mode": "file",
+            "result_path": "/workspace/261213000000.completed",
+            "deadline": "2099-01-01T00:00:00+08:00",
+        }
+        self.plugin._pending_retrieve["0001"] = {
+            "task_id": "task-old",
+            "sandbox_id": "env-shared",
+            "due_at": "2099-01-01T00:00:00+08:00",
+        }
+        self.plugin._cancel_checks_map()["0001"] = {
+            "task_id": "task-old",
+            "sandbox_id": "env-shared",
+            "due_at": "2026-12-13T00:00:00+08:00",
+            **notify,
+        }
+        self.plugin._client = lambda: _ClientStub(status="cancelled")
+        await self.plugin._upstream_cancel_check_one("0001", expected_task_id="task-old")
+        self.assertEqual(len(sent), 1)
+        umo, chain = sent[0]
+        self.assertEqual(umo, "aiocqhttp:GroupMessage:12345")
+        self.assertIsInstance(chain.chain[0], self.module.Comp.At)
+        self.assertEqual(str(chain.chain[0].qq), "424242")
+        self.assertIn("疑似已被上游取消", chain.chain[1].text)
+        self.assertEqual(self.plugin._short_index["0001"]["last_status"], "cancelled")
+        self.assertNotIn("0001", self.plugin._file_polls)
+        self.assertNotIn("0001", self.plugin._pending_retrieve)
+
+        # 2) /agstop 手动取消 -> 清除检测且即使检测触发也不提示
+        sent.clear()
+        self.plugin._cancel_checks_map()["0001"] = {
+            "task_id": "task-old",
+            "sandbox_id": "env-shared",
+            "due_at": "2099-01-01T00:00:00+08:00",
+            **notify,
+        }
+        stop_stub = _ClientStub(status="cancelled")
+        self.plugin._client = lambda: stop_stub
+        ok, _msg = await self.plugin._stop_task("0001")
+        self.assertTrue(ok)
+        self.assertNotIn("0001", self.plugin._cancel_checks_map())
+        self.assertTrue(self.plugin._is_stopped_by_user("0001", "task-old"))
+        # 模拟竞态：即使强行放回一条同 task_id 的检测记录，也不会误报
+        self.plugin._cancel_checks_map()["0001"] = {
+            "task_id": "task-old",
+            "sandbox_id": "env-shared",
+            "due_at": "2026-12-13T00:00:00+08:00",
+            **notify,
+        }
+        await self.plugin._upstream_cancel_check_one("0001", expected_task_id="task-old")
+        self.assertEqual(sent, [])
+
+        # 3) 状态仍为 in_progress 时不误报
+        self.plugin._clear_stopped_by_user("0001", "task-old")
+        self.plugin._client = lambda: _ClientStub(status="in_progress")
+        self.plugin._cancel_checks_map()["0001"] = {
+            "task_id": "task-old",
+            "sandbox_id": "env-shared",
+            "due_at": "2026-12-13T00:00:00+08:00",
+            **notify,
+        }
+        await self.plugin._upstream_cancel_check_one("0001", expected_task_id="task-old")
+        self.assertEqual(sent, [])
+
+        # 4) 同一短号 /agc 续接新 task_id 后，旧 /agstop 标记不影响新任务的上游取消检测
+        self.plugin._mark_stopped_by_user("0001", "task-old")
+        self.plugin._short_index["0001"]["retrieved"] = "1"
+        self.plugin._short_index["0001"]["last_status"] = "cancelled"
+        adopt = _AdoptClient(self)
+        self.plugin._client = lambda: adopt
+        cont = await self.plugin._do_continue(
+            prompt="retry after stop", task_id="0001", notify=notify
+        )
+        self.assertTrue(cont.ok, cont.text)
+        self.assertFalse(self.plugin._is_stopped_by_user("0001", "task-new"))
+        self.assertIn("0001", self.plugin._cancel_checks_map())
+        self.plugin._client = lambda: _ClientStub(status="cancelled")
+        await self.plugin._upstream_cancel_check_one("0001", expected_task_id="task-new")
+        self.assertEqual(len(sent), 1)
+        self.assertIn("疑似已被上游取消", sent[0][1].chain[1].text)
+
+    async def test_status_poll_mode_skips_completed_file_and_supports_auto_send(self):
+        sent: list[tuple[str, object]] = []
+
+        async def send_message(umo, chain):
+            sent.append((umo, chain))
+
+        self.plugin.context = types.SimpleNamespace(send_message=send_message)
+        self.plugin.config["receipt"] = {
+            "auto_retrieve": True,
+            "file_status_poll": True,
+            "poll_mode": "status",
+            "auto_send_result": False,
+            "image_receipt": False,
+            "upstream_cancel_check": True,
+        }
+        notify = {
+            "umo": "aiocqhttp:GroupMessage:777",
+            "sender_id": "9001",
+            "sender_name": "Bob",
+            "origin": "command",
+        }
+        # 提交时（新检测模式）不附加 .completed 创建指令，poll 记录 mode=status 且 result_path 为空
+        receipt = await self.submit(notify=notify)
+        self.assertTrue(receipt.ok, receipt.text)
+        payload = json.loads(self.requests[-1].content)
+        self.assertNotIn(".completed", payload["input"])
+        self.assertEqual(self.plugin._file_polls["0002"]["mode"], "status")
+        self.assertEqual(self.plugin._file_polls["0002"]["result_path"], "")
+
+        # 1) 状态仍为 in_progress -> 继续保留轮询，不发送消息
+        self.plugin._get_interaction_bound = AsyncMock(
+            return_value={"id": "task-new", "status": "in_progress", "output_text": ""}
+        )
+        await self.plugin._file_poll_one("0002")
+        self.assertIn("0002", self.plugin._file_polls)
+        self.assertEqual(sent, [])
+
+        # 2) 状态变为 completed 且 auto_send_result=False -> 发送完成提醒，不标记 retrieved
+        self.plugin._get_interaction_bound = AsyncMock(
+            return_value={
+                "id": "task-new",
+                "status": "completed",
+                "output_text": "final summary body",
+            }
+        )
+        await self.plugin._file_poll_one("0002")
+        self.assertNotIn("0002", self.plugin._file_polls)
+        self.assertNotIn("0002", self.plugin._cancel_checks_map())
+        self.assertEqual(self.plugin._short_index["0002"]["last_status"], "completed")
+        self.assertNotEqual(self.plugin._short_index["0002"].get("retrieved"), "1")
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(str(sent[0][1].chain[0].qq), "9001")
+        self.assertIn("已完成（completed）", sent[0][1].chain[1].text)
+        self.assertIn("/agr 0002", sent[0][1].chain[1].text)
+
+        # 3) auto_send_result=True 且关闭图片回执 -> 自动发送完整文本回执并标记 retrieved=1
+        sent.clear()
+        self.plugin.config["receipt"]["auto_send_result"] = True
+        self.plugin._schedule_file_poll(
+            "0002",
+            task_id="task-new",
+            sandbox_id="env-shared",
+            mode="status",
+            notify=notify,
+        )
+        await self.plugin._file_poll_one("0002")
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(str(sent[0][1].chain[0].qq), "9001")
+        self.assertIn("final summary body", sent[0][1].chain[1].text)
+        self.assertEqual(self.plugin._short_index["0002"].get("retrieved"), "1")
+
+        # 4) auto_send_result=True 且开启图片回执 -> 自动发送图片回执 + 产物路径
+        sent.clear()
+        self.plugin._short_index["0002"].pop("retrieved", None)
+        self.plugin.config["receipt"]["image_receipt"] = True
+        self.plugin.config["receipt"]["image_receipt_min_length"] = 5
+        self.plugin._render_receipt_image = AsyncMock(return_value="/tmp/receipt_0002.png")
+        self.plugin._schedule_file_poll(
+            "0002",
+            task_id="task-new",
+            sandbox_id="env-shared",
+            mode="status",
+            notify=notify,
+        )
+        await self.plugin._file_poll_one("0002")
+        # @ 与图片必须分两条发：带图消息在 QQ 官方走 content 模式，At 标签不会被解析
+        self.assertEqual(len(sent), 2)
+        header_comps = sent[0][1].chain
+        self.assertEqual(str(header_comps[0].qq), "9001")
+        self.assertFalse(
+            any(isinstance(c, self.module.Comp.Image) for c in header_comps)
+        )
+        image_comps = sent[1][1].chain
+        self.assertFalse(
+            any(isinstance(c, self.module.Comp.At) for c in image_comps)
+        )
+        self.assertTrue(
+            any(
+                isinstance(c, self.module.Comp.Image)
+                and str(getattr(c, "file", "")).endswith("/tmp/receipt_0002.png")
+                for c in image_comps
+            )
+        )
+        self.assertEqual(self.plugin._short_index["0002"].get("retrieved"), "1")
+
+        # 5) 切回旧检测 (file) 时即使 auto_send_result=True 也不生效，且发送新版旧检测文案
+        sent.clear()
+        self.plugin.config["receipt"]["poll_mode"] = "file"
+        self.plugin.config["receipt"]["auto_send_result"] = True
+        self.assertFalse(self.plugin._auto_send_result_enabled())
+        self.plugin._sandbox_has_file = AsyncMock(return_value=True)
+        self.plugin._schedule_file_poll(
+            "0002",
+            task_id="task-new",
+            sandbox_id="env-shared",
+            result_path="/workspace/261213000000.completed",
+            mode="file",
+            notify=notify,
+        )
+        await self.plugin._file_poll_one("0002")
+        self.assertEqual(len(sent), 1)
+        old_text = sent[0][1].chain[1].text
+        self.assertIn("可能已经完成", old_text)
+        self.assertIn("/agget 0002", old_text)
+        self.assertIn("/agr 0002", old_text)
 
 
 class ImageRoutingTests(unittest.IsolatedAsyncioTestCase):

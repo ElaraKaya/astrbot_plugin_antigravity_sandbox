@@ -55,7 +55,10 @@
         "description": "系统提示词 (instruction)",
         "type": "text",
         "hint": "传给 Interactions API 的 system_instruction 字段，用于定制沙盒智能体行为。默认为空；仅在开启「启用系统提示词」且内容非空时生效。",
-        "default": ""
+        "default": "",
+        "condition": {
+          "instruction_enabled": true
+        }
       }
     }
   },
@@ -99,13 +102,16 @@
         "description": "进度反馈阈值（MB）",
         "type": "int",
         "hint": "每下载这么多就反馈一次。文件小于这个值时不反馈。默认 40。小于 1 时按 40 处理。",
-        "default": 40
+        "default": 40,
+        "condition": {
+          "progress": true
+        }
       }
     }
   },
   "receipt": {
     "description": "取回回执",
-    "hint": "控制回执怎么发到聊天。图片回执只用于状态为 completed 的取回。沙盒路径回执只决定回执里写不写工作空间路径。",
+    "hint": "控制回执呈现、上游取消检测与任务完成检测。图片回执只用于状态为 completed 的取回。",
     "type": "object",
     "items": {
       "sandbox_path_receipt": {
@@ -114,6 +120,12 @@
         "hint": "开启后，提交、续接和取回的回执写上工作空间路径，并说明用 /agget 或 get_sandbox_task 拉取。关闭后回执不写路径。沙盒始终被要求把产物存到 /workspace 下，不受此开关影响。",
         "default": true
       },
+      "truncate_chars": {
+        "description": "回执截断字符数",
+        "type": "int",
+        "hint": "文本回执超过该长度时截断，默认 2000。只有确定会发送图片回执时不截断，其余一律按此值截断。0 或负数表示不截断。",
+        "default": 2000
+      },
       "image_receipt": {
         "description": "图片回执",
         "type": "bool",
@@ -121,22 +133,22 @@
         "default": true
       },
       "image_receipt_min_length": {
-        "description": "触发图片回执的最少字符数。开启图片回执且状态为 completed 时，仅当回执内容长度大于或等于此阈值时才会渲染成图片，否则保持纯文本发送。",
+        "description": "图片回执最少字符数",
         "type": "int",
-        "hint": "触发图片回执的最少字符数。开启图片回执且状态为 completed 时，仅当回执内容长度大于或等于此阈值时才会渲染成图片，否则保持纯文本发送。",
-        "default": 200
-      },
-      "truncate_chars": {
-        "description": "回执截断字符数",
-        "type": "int",
-        "hint": "文本回执超过该长度时截断，默认 2000。只有确定会发送图片回执时不截断，其余一律按此值截断。0 或负数表示不截断。",
-        "default": 2000
+        "hint": "开启图片回执且状态为 completed 时，仅当回执正文长度大于或等于此阈值时才会渲染成图片，否则保持纯文本发送。0 或负数表示不限制长度。",
+        "default": 200,
+        "condition": {
+          "image_receipt": true
+        }
       },
       "receipt_template": {
         "description": "渲染模板",
         "type": "string",
         "hint": "渲染回执图片所用的 t2i 模板名称（如 base、astrbot_vitepress、astrbot_powershell 或自定义模板名）。留空表示沿用 AstrBot 当前选中的模板。",
-        "default": ""
+        "default": "",
+        "condition": {
+          "image_receipt": true
+        }
       },
       "auto_retrieve": {
         "description": "1 小时后自动取回",
@@ -144,29 +156,69 @@
         "hint": "提交或续接满 1 小时仍未手动取回时，后台查询一次并写日志，不推送到会话。手动取回会取消这次等待。",
         "default": true
       },
-      "file_status_poll": {
-        "description": "完成标记提醒",
+      "upstream_cancel_check": {
+        "description": "上游取消检测（1 分钟）",
         "type": "bool",
-        "hint": "开启后，提交时让沙盒做完再写一个空的完成标记文件。插件按下方间隔去看这个文件，最多看 1 小时。看到了就在原会话提示用 /agr 取回。/agr 问到任务还在跑（in_progress）时继续看；问到已结束才停。默认开启。",
+        "hint": "开启后，任务提交或续接 1 分钟后自动检测一次远端状态；若非 /agstop 手动取消却变为 cancelled，则在原会话 @ 提交人提示疑似被上游取消。默认开启。",
         "default": true
       },
+      "file_status_poll": {
+        "description": "任务完成检测",
+        "type": "bool",
+        "hint": "开启后按下方所选检测方式与间隔轮询后台任务是否完成（最多 1 小时）。/agr 问到任务还在跑（in_progress）时继续检测；问到已结束才停。默认开启。",
+        "default": true
+      },
+      "poll_mode": {
+        "description": "完成检测方式",
+        "type": "string",
+        "hint": "在旧的完成文件检测与新的任务状态检测之间切换。新检测标记为 (测试)，不会要求沙盒创建也不检测 .completed 文件。",
+        "options": [
+          "file",
+          "status"
+        ],
+        "labels": [
+          "完成文件检测（旧）",
+          "任务状态检测 (测试)"
+        ],
+        "subtitles": [
+          "旧检测：让沙盒创建 .completed 空文件，检测到后提示可用 /agget 取回对应文件，稍后用 /agr 取回任务",
+          "新检测 (测试)：像 /agr 一样定时查询任务状态直到 completed，不创建也不检测完成文件，支持完成后自动发送结果"
+        ],
+        "default": "file",
+        "condition": {
+          "file_status_poll": true
+        }
+      },
       "file_poll_interval": {
-        "description": "完成标记查询间隔（秒）",
+        "description": "完成检测间隔（秒）",
         "type": "int",
-        "hint": "隔多久去沙盒看一次完成标记。默认 30 秒。最小 5 秒。",
-        "default": 30
+        "hint": "隔多久检测一次任务完成状态。默认 30 秒。最小 5 秒。",
+        "default": 30,
+        "condition": {
+          "file_status_poll": true
+        }
+      },
+      "auto_send_result": {
+        "description": "完成后自动发送结果",
+        "type": "bool",
+        "hint": "仅在选择「任务状态检测 (测试)」时生效。开启后，检测到任务状态为 completed 时自动将取回结果（遵循图片回执与截断设置）发送到原会话；关闭时仅发送完成提醒。",
+        "default": false,
+        "condition": {
+          "file_status_poll": true,
+          "poll_mode": "status"
+        }
       }
     }
   },
   "probe": {
     "description": "测试功能",
-    "hint": "还在试的开关。默认不影响 /ags、/agc 的完成提醒。",
+    "hint": "还在试的开关。默认不影响 /ags、/agc、/agnew 的完成提醒与上游取消提示。",
     "type": "object",
     "items": {
       "completed_notify": {
         "description": "工具提交也提醒",
         "type": "bool",
-        "hint": "/ags、/agc 提交的，看到完成标记后照常在原会话提示。模型用工具提交的默认只写日志、不发消息，避免打断当前对话。打开后，工具提交也照常提示。默认关闭。",
+        "hint": "/ags、/agc、/agnew 提交的任务照常在原会话提示（或自动发送结果）。模型用工具提交的默认只写日志、不发消息，避免打断当前对话。打开后，工具提交的完成提醒、自动发送结果与上游取消提示也会发到原会话。默认关闭。",
         "default": false
       }
     }
@@ -186,38 +238,57 @@
         "description": "上传 Webhook 地址",
         "type": "string",
         "hint": "完整 POST 上传接口，例如 https://example.com/Webhook/upload。插件不会自动拼接路径。",
-        "default": ""
+        "default": "",
+        "condition": {
+          "enabled": true
+        }
       },
       "public_base_url": {
         "description": "公网访问基础地址",
         "type": "string",
         "hint": "用于拼接上传后的文件 URL，例如 https://example.com。",
-        "default": ""
+        "default": "",
+        "condition": {
+          "enabled": true
+        }
       },
       "token": {
         "description": "Bearer Token",
         "type": "string",
         "hint": "存为当前 Google 项目内的 bearer 凭据，由出站代理注入到 Webhook 主机。不写入沙盒，不写日志。一个项目只配一套图床。",
         "default": "",
-        "secret": true
+        "secret": true,
+        "condition": {
+          "enabled": true
+        }
       },
       "prefix": {
         "description": "默认上传目录",
         "type": "string",
         "hint": "例如 agysb。Agent 和插件上传文件时使用此目录。",
-        "default": "agysb"
-      },
-      "receipt_base_url": {
-        "description": "回执基础地址",
-        "type": "string",
-        "hint": "只替换回执里图床链接的域名，后面仍拼接上传目录和文件名。留空则使用公网访问基础地址。QQ 群中频繁发送未备案域名，域名容易被标记。不改变发给沙盒的公网地址。",
-        "default": ""
+        "default": "agysb",
+        "condition": {
+          "enabled": true
+        }
       },
       "receipt_url": {
         "description": "回执图床 URL",
         "type": "bool",
         "hint": "开启后，提交、续接和取回的回执写上图床链接。关闭后不写。是否要求沙盒上传仍由「启用上传图床」决定。",
-        "default": true
+        "default": true,
+        "condition": {
+          "enabled": true
+        }
+      },
+      "receipt_base_url": {
+        "description": "回执基础地址",
+        "type": "string",
+        "hint": "只替换回执里图床链接的域名，后面仍拼接上传目录和文件名。留空则使用公网访问基础地址。QQ 群中频繁发送未备案域名，域名容易被标记。不改变发给沙盒的公网地址。",
+        "default": "",
+        "condition": {
+          "enabled": true,
+          "receipt_url": true
+        }
       }
     }
   },
@@ -236,7 +307,40 @@
         "description": "闲置多久可回收（小时）",
         "type": "int",
         "hint": "从本插件最后一次 submit、retrieve、continue，或 Google last_accessed 起算。默认 72 小时（3 天），方便过几天继续 /agcontinue。",
-        "default": 72
+        "default": 72,
+        "condition": {
+          "auto_cleanup": true
+        }
+      },
+      "keep_recent": {
+        "description": "每个 Key 至少保留的最近沙盒数",
+        "type": "int",
+        "hint": "即使已过闲置时间也先留着，方便续接最近任务。按 last_accessed 或 last_used_at 取最新。",
+        "default": 2,
+        "condition": {
+          "auto_cleanup": true
+        }
+      },
+      "scope": {
+        "description": "自动回收范围",
+        "type": "string",
+        "hint": "tracked：只删本插件记录过的 sandbox。all：删除该 Gemini 项目里所有可回收环境，可能影响同一 Key 的其它工具。",
+        "options": [
+          "tracked",
+          "all"
+        ],
+        "labels": [
+          "仅本插件记录的沙盒 (tracked)",
+          "项目内全部可回收环境 (all)"
+        ],
+        "subtitles": [
+          "只回收本插件创建并记录过的闲置沙盒（推荐）",
+          "回收当前 Gemini 项目里全部可回收环境，可能影响同一 Key 的其它工具"
+        ],
+        "default": "tracked",
+        "condition": {
+          "auto_cleanup": true
+        }
       },
       "cleanup_sessions": {
         "description": "自动清理会话",
@@ -248,26 +352,19 @@
         "description": "会话闲置多久可清理（小时）",
         "type": "int",
         "hint": "按会话记录时间起算，默认 24 小时。清理只删除该交互与本地短号记录，不会动沙盒里的共享文件。",
-        "default": 24
+        "default": 24,
+        "condition": {
+          "cleanup_sessions": true
+        }
       },
       "session_keep_recent": {
         "description": "每个沙盒至少保留的最近会话数",
         "type": "int",
         "hint": "即使已过闲置时间也先留着，默认 1。填 0 也按 1 处理，避免沙盒一条会话都不剩。",
-        "default": 1
-      },
-      "keep_recent": {
-        "description": "每个 Key 至少保留的最近沙盒数",
-        "type": "int",
-        "hint": "即使已过闲置时间也先留着，方便续接最近任务。按 last_accessed 或 last_used_at 取最新。",
-        "default": 2
-      },
-      "scope": {
-        "description": "自动回收范围",
-        "type": "string",
-        "hint": "tracked：只删本插件记录过的 sandbox。all：删除该 Gemini 项目里所有可回收环境，可能影响同一 Key 的其它工具。",
-        "options": ["tracked", "all"],
-        "default": "tracked"
+        "default": 1,
+        "condition": {
+          "cleanup_sessions": true
+        }
       },
       "on_quota": {
         "description": "配额打满时紧急回收并重试",

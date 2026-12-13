@@ -4,6 +4,12 @@
     "short_desc": "向 Google Antigravity 托管智能体提交沙盒任务并取回产物",
     "desc": "向 Google Antigravity 托管智能体提交沙盒任务并取回产物。支持 Dashboard「沙盒文件」页面浏览、下载、上传与删除沙盒。"
   },
+  "views": {
+    "sandbox-files": {
+      "title": "沙盒文件",
+      "description": "按独立会话任务浏览沙盒共享文件；删除沙盒会移除全部关联任务和短号。下载带真实进度，可取消，同时最多两路。"
+    }
+  },
   "pages": {
     "sandbox-files": {
       "title": "沙盒文件",

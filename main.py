@@ -183,6 +183,7 @@ DEFAULT_SESSION_KEEP_RECENT = 1
 AUTO_RETRIEVE_SECONDS = 60 * 60
 STOP_AUTO_RETRIEVE_SECONDS = 10
 AUTO_RETRIEVE_TICK_SECONDS = 30.0
+UPSTREAM_CANCEL_CHECK_SECONDS = 60
 FILE_POLL_SECONDS = 60 * 60
 FILE_POLL_INTERVAL_SECONDS = 30.0
 PULL_TEMP_TTL_SECONDS = 30 * 60
@@ -597,7 +598,21 @@ def completed_marker_instruction(stamp: str) -> str:
 
 
 def file_poll_notice(short: str) -> str:
-    return f"任务 {short} 可能已经完成，请使用 /agr {short} 取回"
+    return (
+        f"任务 {short} 可能已经完成，"
+        f"可使用 /agget {short} <文件路径> 取回对应文件，稍后可用 /agr {short} 取回任务"
+    )
+
+
+def status_poll_notice(short: str) -> str:
+    return f"任务 {short} 已完成（completed），请使用 /agr {short} 取回"
+
+
+def upstream_cancel_notice(short: str) -> str:
+    return (
+        f"任务 {short} 提交 1 分钟后状态为 cancelled（非 /agstop 取消），"
+        f"疑似已被上游取消，请使用 /agr {short} 查看或重新提交"
+    )
 
 
 def _notify_from_event(event: Any, origin: str) -> dict[str, str] | None:
@@ -1143,8 +1158,8 @@ def _submit_parameters() -> dict:
                     "无论是否指定其它类型，都会额外要求一份 result.md；已经包含 result.md 时不追加。"
                     "插件提交时自动加 YYMMDDHHMMSS_ 前缀，并要求沙盒保存到 "
                     "/workspace/<时间戳文件名>。图床开启且配置齐全时同时要求上传。"
-                    "「取回回执 / 完成标记提醒」开启时，还会额外要求沙盒在完成时创建 "
-                    "<时间戳>.completed 空文件。"
+                    "「取回回执 / 任务完成检测」使用旧的完成文件检测时，还会额外要求沙盒在完成时创建 "
+                    "<时间戳>.completed 空文件；使用「任务状态检测 (测试)」时不创建完成文件。"
                 ),
             },
             "file_paths": {
@@ -1201,8 +1216,8 @@ def _continue_parameters() -> dict:
                     "留空则默认 result.md。无论是否指定其它类型，都会额外要求一份 result.md；"
                     "已经包含 result.md 时不追加。插件自动加时间戳前缀，并要求沙盒保存到 "
                     "/workspace/<时间戳文件名>。图床开启且配置齐全时同时要求上传。"
-                    "「取回回执 / 完成标记提醒」开启时，还会额外要求沙盒在完成时创建 "
-                    "<时间戳>.completed 空文件。"
+                    "「取回回执 / 任务完成检测」使用旧的完成文件检测时，还会额外要求沙盒在完成时创建 "
+                    "<时间戳>.completed 空文件；使用「任务状态检测 (测试)」时不创建完成文件。"
                 ),
             },
             "file_paths": {
@@ -1263,6 +1278,7 @@ class AntigravitySandboxPlugin(Star):
         self._env_meta: dict[str, dict[str, str]] = self._load_env_meta()
         self._pending_retrieve: dict[str, dict[str, str]] = self._load_pending_retrieve()
         self._file_polls: dict[str, dict[str, str]] = self._load_file_polls()
+        self._cancel_checks: dict[str, dict[str, str]] = self._load_cancel_checks()
         self._scrub_persisted_secrets()
         self._cleanup_lock = asyncio.Lock()
         self._startup_task: asyncio.Task[None] | None = None
@@ -1270,6 +1286,7 @@ class AntigravitySandboxPlugin(Star):
         self._file_poll_task: asyncio.Task[None] | None = None
         self._pull_cleanup_task: asyncio.Task[None] | None = None
         self._agget_tasks: set[asyncio.Task[None]] = set()
+        self._cancel_check_tasks: dict[str, asyncio.Task[None]] = {}
         self._ui_pull_sem = asyncio.Semaphore(UI_PULL_CONCURRENCY)
         self._ui_jobs: dict[str, dict[str, Any]] = {}
         submit_tool = SubmitSandboxTaskTool()
@@ -1295,6 +1312,7 @@ class AntigravitySandboxPlugin(Star):
         self._auto_retrieve_task = asyncio.create_task(self._auto_retrieve_loop())
         self._file_poll_task = asyncio.create_task(self._file_poll_loop())
         self._pull_cleanup_task = asyncio.create_task(self._pull_temp_cleanup_loop())
+        self._resume_upstream_cancel_checks()
         if not self._env_auto_cleanup():
             return
         self._startup_task = asyncio.create_task(self._startup_sweep())
@@ -1320,7 +1338,10 @@ class AntigravitySandboxPlugin(Star):
         try:
             return Path(StarTools.get_data_dir(PLUGIN_NAME)).resolve()
         except Exception:
-            from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
+            try:
+                from astrbot.api.util import get_astrbot_plugin_data_path
+            except ImportError:
+                from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
 
             path = Path(get_astrbot_plugin_data_path()) / PLUGIN_NAME
             path.mkdir(parents=True, exist_ok=True)
@@ -1362,6 +1383,9 @@ class AntigravitySandboxPlugin(Star):
 
     def _file_poll_file(self) -> Path:
         return self._data_dir / "file_poll.json"
+
+    def _cancel_check_file(self) -> Path:
+        return self._data_dir / "cancel_check.json"
 
     def _group(self, name: str) -> dict[str, Any]:
         raw = (self.config or {}).get(name)
@@ -1725,10 +1749,38 @@ class AntigravitySandboxPlugin(Star):
             else:
                 logger.warning(f"自动取回 {short} 失败: {first_line}")
 
+    def _upstream_cancel_check_enabled(self) -> bool:
+        return _as_bool(
+            self._setting(
+                "receipt", "upstream_cancel_check", "upstream_cancel_check", True
+            ),
+            True,
+        )
+
     def _file_poll_enabled(self) -> bool:
         return _as_bool(
             self._setting("receipt", "file_status_poll", "file_status_poll", True),
             True,
+        )
+
+    def _poll_mode(self) -> str:
+        raw = _as_str(
+            self._setting("receipt", "poll_mode", "poll_mode", "file")
+        ).lower()
+        return "status" if raw == "status" else "file"
+
+    def _uses_file_marker_poll(self) -> bool:
+        return self._file_poll_enabled() and self._poll_mode() == "file"
+
+    def _uses_status_poll(self) -> bool:
+        return self._file_poll_enabled() and self._poll_mode() == "status"
+
+    def _auto_send_result_enabled(self) -> bool:
+        if not self._uses_status_poll():
+            return False
+        return _as_bool(
+            self._setting("receipt", "auto_send_result", "auto_send_result", False),
+            False,
         )
 
     def _file_poll_interval(self) -> float:
@@ -1740,6 +1792,292 @@ class AntigravitySandboxPlugin(Star):
         if seconds < 5:
             seconds = 5
         return seconds
+
+    def _cancel_checks_map(self) -> dict[str, dict[str, str]]:
+        mapping = getattr(self, "_cancel_checks", None)
+        if not isinstance(mapping, dict):
+            mapping = {}
+            self._cancel_checks = mapping
+        return mapping
+
+    def _cancel_check_tasks_map(self) -> dict[str, asyncio.Task[None]]:
+        tasks = getattr(self, "_cancel_check_tasks", None)
+        if not isinstance(tasks, dict):
+            tasks = {}
+            self._cancel_check_tasks = tasks
+        return tasks
+
+    def _load_cancel_checks(self) -> dict[str, dict[str, str]]:
+        path = self._cancel_check_file()
+        if not path.exists():
+            return {}
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                return {}
+            pending: dict[str, dict[str, str]] = {}
+            for key, value in data.items():
+                short = _as_str(key)
+                if not short or not isinstance(value, dict):
+                    continue
+                task_id = _as_str(value.get("task_id"))
+                sandbox_id = _as_str(value.get("sandbox_id"))
+                due_at = _as_str(value.get("due_at"))
+                if not task_id or not sandbox_id or not due_at:
+                    continue
+                pending[short] = {
+                    "task_id": task_id,
+                    "sandbox_id": sandbox_id,
+                    "due_at": due_at,
+                    "umo": _as_str(value.get("umo")),
+                    "sender_id": _as_str(value.get("sender_id")),
+                    "sender_name": _as_str(value.get("sender_name")),
+                    "origin": _as_str(value.get("origin")),
+                }
+            return pending
+        except Exception as e:
+            logger.warning(f"读取 cancel_check.json 失败: {e}")
+            return {}
+
+    def _save_cancel_checks(self) -> None:
+        try:
+            _write_json(self._cancel_check_file(), self._cancel_checks_map())
+        except Exception as e:
+            logger.warning(f"写入 cancel_check.json 失败: {e}")
+
+    def _mark_stopped_by_user(self, short: str, task_id: str) -> None:
+        short = _as_str(short)
+        task_id = _as_str(task_id)
+        if not short or short not in self._short_index:
+            return
+        item = dict(self._short_index[short])
+        item["stopped_by_user"] = "1"
+        if task_id:
+            item["stopped_task_id"] = task_id
+        self._short_index[short] = item
+        self._save_short_index()
+
+    def _clear_stopped_by_user(self, short: str, task_id: str = "") -> None:
+        short = _as_str(short)
+        task_id = _as_str(task_id)
+        if not short or short not in self._short_index:
+            return
+        item = dict(self._short_index[short])
+        if task_id and _as_str(item.get("stopped_task_id")) not in {"", task_id}:
+            return
+        changed = False
+        for k in ("stopped_by_user", "stopped_task_id"):
+            if k in item:
+                item.pop(k, None)
+                changed = True
+        if changed:
+            self._short_index[short] = item
+            self._save_short_index()
+
+    def _is_stopped_by_user(self, short: str, task_id: str = "") -> bool:
+        item = self._short_index.get(_as_str(short)) or {}
+        if _as_str(item.get("stopped_by_user")).lower() not in {"1", "true", "yes"}:
+            return False
+        stopped_tid = _as_str(item.get("stopped_task_id"))
+        target_tid = _as_str(task_id)
+        if stopped_tid and target_tid:
+            return stopped_tid == target_tid
+        return True
+
+    def _spawn_upstream_cancel_task(
+        self, short: str, task_id: str, *, delay: float
+    ) -> None:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        tasks = self._cancel_check_tasks_map()
+        prev = tasks.pop(short, None)
+        if prev is not None and not prev.done():
+            prev.cancel()
+        task = asyncio.create_task(
+            self._upstream_cancel_check_after_delay(
+                short, task_id, delay=max(0.0, float(delay))
+            )
+        )
+        tasks[short] = task
+
+        def _cleanup(done_task: asyncio.Task[None]) -> None:
+            if tasks.get(short) is done_task:
+                tasks.pop(short, None)
+
+        task.add_done_callback(_cleanup)
+
+    def _schedule_upstream_cancel_check(
+        self,
+        short: str,
+        *,
+        task_id: str,
+        sandbox_id: str,
+        notify: dict[str, str] | None,
+        delay: float = UPSTREAM_CANCEL_CHECK_SECONDS,
+    ) -> None:
+        short = _as_str(short)
+        task_id = _as_str(task_id)
+        sandbox_id = _as_str(sandbox_id)
+        if not self._upstream_cancel_check_enabled():
+            return
+        if not short or not task_id or not sandbox_id:
+            return
+        note = notify or {}
+        now = _now()
+        wait = max(0.0, float(delay))
+        checks = self._cancel_checks_map()
+        checks[short] = {
+            "task_id": task_id,
+            "sandbox_id": sandbox_id,
+            "due_at": (now + timedelta(seconds=wait)).isoformat(),
+            "umo": _as_str(note.get("umo")),
+            "sender_id": _as_str(note.get("sender_id")),
+            "sender_name": _as_str(note.get("sender_name")),
+            "origin": _as_str(note.get("origin")),
+        }
+        self._save_cancel_checks()
+        self._spawn_upstream_cancel_task(short, task_id, delay=wait)
+
+    def _cancel_upstream_cancel_check(self, short: str, *, save: bool = True) -> bool:
+        short = _as_str(short)
+        if not short:
+            return False
+        tasks = self._cancel_check_tasks_map()
+        running = tasks.pop(short, None)
+        if running is not None and not running.done():
+            running.cancel()
+        checks = self._cancel_checks_map()
+        if short not in checks:
+            return False
+        checks.pop(short, None)
+        if save:
+            self._save_cancel_checks()
+        return True
+
+    def _resume_upstream_cancel_checks(self) -> None:
+        checks = self._cancel_checks_map()
+        if not checks:
+            return
+        now = _now()
+        changed = False
+        for short, info in list(checks.items()):
+            task_id = _as_str(info.get("task_id"))
+            item = self._short_index.get(short)
+            due_at = _parse_iso(_as_str(info.get("due_at")))
+            if (
+                not item
+                or _as_str(item.get("task_id")) != task_id
+                or self._is_stopped_by_user(short, task_id)
+                or due_at is None
+                or (now - due_at).total_seconds() > FILE_POLL_SECONDS
+            ):
+                checks.pop(short, None)
+                changed = True
+                continue
+            remaining = max(0.0, (due_at - now).total_seconds())
+            self._spawn_upstream_cancel_task(short, task_id, delay=remaining)
+        if changed:
+            self._save_cancel_checks()
+
+    async def _upstream_cancel_check_after_delay(
+        self, short: str, task_id: str, *, delay: float
+    ) -> None:
+        try:
+            if delay > 0:
+                await asyncio.sleep(delay)
+            await self._upstream_cancel_check_one(short, expected_task_id=task_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"1 分钟上游取消检测 {short} 异常: {e}")
+
+    async def _upstream_cancel_check_one(
+        self, short: str, *, expected_task_id: str = ""
+    ) -> None:
+        short = _as_str(short)
+        checks = self._cancel_checks_map()
+        info = checks.pop(short, None)
+        if info is not None:
+            self._save_cancel_checks()
+        if not info:
+            return
+        if not self._upstream_cancel_check_enabled():
+            return
+        task_id = _as_str(info.get("task_id"))
+        sandbox_id = _as_str(info.get("sandbox_id"))
+        if expected_task_id and task_id != _as_str(expected_task_id):
+            return
+        item = self._short_index.get(short)
+        if not item or _as_str(item.get("task_id")) != task_id:
+            return
+        if self._is_stopped_by_user(short, task_id):
+            logger.info(f"1 分钟上游取消检测跳过 {short}：已由 /agstop 手动取消")
+            return
+        if (
+            _as_str(item.get("retrieved")).lower() in {"1", "true", "yes"}
+            and file_poll_should_stop(_as_str(item.get("last_status")))
+        ):
+            return
+        key = self._bound_key_of(item, task_id=task_id, sandbox_id=sandbox_id)
+        if not key:
+            logger.warning(f"1 分钟上游取消检测跳过 {short}：缺少绑定的 API Key")
+            return
+        try:
+            status = await self._client().get_interaction_status(task_id, api_key=key)
+        except Exception as e:
+            logger.warning(f"1 分钟上游取消检测 {short} 查询状态失败: {e}")
+            return
+        # 二次检查，防止请求途中触发了 /agstop 或续接覆盖
+        current = self._short_index.get(short)
+        if not current or _as_str(current.get("task_id")) != task_id:
+            return
+        if self._is_stopped_by_user(short, task_id):
+            logger.info(f"1 分钟上游取消检测跳过 {short}：查询期间已由 /agstop 手动取消")
+            return
+        cleaned = _as_str(status).lower()
+        if cleaned != "cancelled":
+            logger.info(f"1 分钟上游取消检测 {short} status={cleaned or 'unknown'}（正常）")
+            return
+        self._set_short_status(short, "cancelled")
+        latest = self._latest_short_for_sandbox(sandbox_id)
+        if short and latest and short != latest:
+            self._touch_sandbox(sandbox_id)
+        else:
+            self._touch_sandbox(sandbox_id, status="cancelled")
+        self._cancel_file_poll(short)
+        self._cancel_auto_retrieve(short)
+        logger.warning(
+            f"1 分钟上游取消检测命中 {short}：status=cancelled（非 /agstop 取消），疑似被上游取消"
+        )
+        await self._notify_upstream_cancelled(short, info)
+
+    async def _notify_upstream_cancelled(
+        self, short: str, info: dict[str, str]
+    ) -> None:
+        umo = _as_str(info.get("umo"))
+        origin = _as_str(info.get("origin"))
+        if not umo:
+            logger.info(f"上游取消提醒 {short} 没有会话，跳过通知")
+            return
+        if not self._completed_notify_enabled_for(origin):
+            logger.info(
+                f"上游取消检测命中 {short}，提交来源 origin={origin or 'unknown'} "
+                "按设置只写日志，未在会话中提示"
+            )
+            return
+        text = upstream_cancel_notice(short)
+        chain = MessageChain()
+        sender_id = _as_str(info.get("sender_id"))
+        if sender_id:
+            chain.at(_as_str(info.get("sender_name")) or sender_id, sender_id)
+        chain.message(text)
+        try:
+            await self.context.send_message(umo, chain)
+        except Exception as e:
+            logger.warning(f"上游取消提醒 {short} 发送失败: {e}")
 
     def _load_file_polls(self) -> dict[str, dict[str, str]]:
         path = self._file_poll_file()
@@ -1759,14 +2097,20 @@ class AntigravitySandboxPlugin(Star):
                 sandbox_id = _as_str(value.get("sandbox_id"))
                 result_path = _as_str(value.get("result_path"))
                 deadline = _as_str(value.get("deadline"))
+                raw_mode = _as_str(value.get("mode")).lower()
+                mode = "status" if raw_mode == "status" else "file"
                 if not task_id or not sandbox_id or not deadline:
                     continue
-                # 1.6.7 起的轮询目标是 .completed 空文件；旧版 result.md 记录直接丢弃
-                if result_path and not is_completed_marker_path(result_path):
-                    continue
+                if mode == "file":
+                    # 1.6.7 起的旧检测轮询目标是 .completed 空文件；旧版 result.md 记录直接丢弃
+                    if not result_path or not is_completed_marker_path(result_path):
+                        continue
+                else:
+                    result_path = ""
                 pending[short] = {
                     "task_id": task_id,
                     "sandbox_id": sandbox_id,
+                    "mode": mode,
                     "result_path": result_path,
                     "deadline": deadline,
                     "next_poll_at": _as_str(value.get("next_poll_at")),
@@ -1792,7 +2136,8 @@ class AntigravitySandboxPlugin(Star):
         *,
         task_id: str,
         sandbox_id: str,
-        result_path: str,
+        result_path: str = "",
+        mode: str = "",
         notify: dict[str, str] | None,
     ) -> None:
         short = _as_str(short)
@@ -1801,13 +2146,20 @@ class AntigravitySandboxPlugin(Star):
         result_path = _as_str(result_path)
         if not self._file_poll_enabled():
             return
-        if not short or not task_id or not sandbox_id or not result_path:
+        effective_mode = _as_str(mode).lower() or self._poll_mode()
+        effective_mode = "status" if effective_mode == "status" else "file"
+        if not short or not task_id or not sandbox_id:
             return
+        if effective_mode == "file" and not result_path:
+            return
+        if effective_mode == "status":
+            result_path = ""
         note = notify or {}
         now = _now()
         self._file_polls[short] = {
             "task_id": task_id,
             "sandbox_id": sandbox_id,
+            "mode": effective_mode,
             "result_path": result_path,
             "deadline": (now + timedelta(seconds=FILE_POLL_SECONDS)).isoformat(),
             "next_poll_at": (now + timedelta(seconds=self._file_poll_interval())).isoformat(),
@@ -1833,7 +2185,7 @@ class AntigravitySandboxPlugin(Star):
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
-                    logger.warning(f"文件状态轮询循环异常: {e}")
+                    logger.warning(f"任务完成轮询循环异常: {e}")
                     delay = self._file_poll_interval()
                 await asyncio.sleep(delay)
         except asyncio.CancelledError:
@@ -1851,7 +2203,7 @@ class AntigravitySandboxPlugin(Star):
             if expired:
                 for short in expired:
                     self._file_polls.pop(short, None)
-                    logger.info(f"文件状态轮询放弃 {short}：1 小时内未取到 .completed 完成标记")
+                    logger.info(f"完成状态轮询放弃 {short}：1 小时超时")
                 self._save_file_polls()
             return self._file_poll_interval()
         due: list[str] = []
@@ -1880,11 +2232,28 @@ class AntigravitySandboxPlugin(Star):
         info = self._file_polls.get(short)
         if not info:
             return
+        mode = _as_str(info.get("mode")).lower() or "file"
         deadline = _parse_iso(_as_str(info.get("deadline")))
         if deadline is not None and deadline <= _now():
             self._file_polls.pop(short, None)
             self._save_file_polls()
-            logger.info(f"文件状态轮询放弃 {short}：1 小时内未取到 .completed 完成标记")
+            if mode == "status":
+                logger.info(f"任务状态轮询放弃 {short}：1 小时内未检测到 completed 状态")
+            else:
+                logger.info(f"文件状态轮询放弃 {short}：1 小时内未取到 .completed 完成标记")
+            return
+        current = self._short_index.get(short)
+        expected_tid = _as_str(info.get("task_id"))
+        if (
+            current is not None
+            and expected_tid
+            and _as_str(current.get("task_id")) != expected_tid
+        ):
+            self._file_polls.pop(short, None)
+            self._save_file_polls()
+            return
+        if mode == "status":
+            await self._status_poll_one(short, info)
             return
         found = False
         try:
@@ -1901,6 +2270,71 @@ class AntigravitySandboxPlugin(Star):
         self._save_file_polls()
         logger.info(f"文件状态轮询取到 {short} {_as_str(info.get('result_path'))}")
         await self._notify_file_ready(short, info)
+
+    async def _status_poll_one(self, short: str, info: dict[str, str]) -> None:
+        """新检测机制 (测试)：按取回任务方式查询远端状态，检测到 completed 时通知或自动发送结果。"""
+        task_id = _as_str(info.get("task_id"))
+        sandbox_id = _as_str(info.get("sandbox_id"))
+        item = self._short_index.get(short)
+        if not item or not task_id or not sandbox_id:
+            self._file_polls.pop(short, None)
+            self._save_file_polls()
+            return
+        assigned_key = self._bound_key_of(item, task_id=task_id, sandbox_id=sandbox_id)
+        if not assigned_key:
+            logger.warning(f"任务状态轮询停止 {short}：缺少绑定的 API Key")
+            self._file_polls.pop(short, None)
+            self._save_file_polls()
+            return
+        client = self._client()
+        try:
+            data = await self._get_interaction_bound(
+                client, task_id, assigned_key=assigned_key
+            )
+        except Exception as e:
+            logger.info(f"任务状态轮询 {short} 暂未取到状态，下轮重试: {e}")
+            info["next_poll_at"] = (
+                _now() + timedelta(seconds=self._file_poll_interval())
+            ).isoformat()
+            self._save_file_polls()
+            return
+        cur_info = self._file_polls.get(short)
+        if not cur_info or _as_str(cur_info.get("task_id")) != task_id:
+            return
+        cur_item = self._short_index.get(short)
+        if not cur_item or _as_str(cur_item.get("task_id")) != task_id:
+            self._file_polls.pop(short, None)
+            self._save_file_polls()
+            return
+        status = _as_str(data.get("status")).lower() or "unknown"
+        if not file_poll_should_stop(status):
+            cur_info["next_poll_at"] = (
+                _now() + timedelta(seconds=self._file_poll_interval())
+            ).isoformat()
+            self._save_file_polls()
+            return
+        self._file_polls.pop(short, None)
+        self._save_file_polls()
+        latest = self._latest_short_for_sandbox(sandbox_id)
+        if short and latest and short != latest:
+            self._touch_sandbox(sandbox_id)
+        else:
+            self._touch_sandbox(sandbox_id, status=status)
+        self._set_short_status(short, status)
+        logger.info(f"任务状态轮询检测到 {short} 终态 status={status}")
+        if status != "completed":
+            # 若是 cancelled 保留 1 分钟上游取消检测，让其在满足条件时 @ 提交人；
+            # 其它非 completed 终态则一并收尾。
+            if status != "cancelled":
+                self._cancel_upstream_cancel_check(short)
+            self._cancel_auto_retrieve(short)
+            return
+        self._cancel_upstream_cancel_check(short)
+        self._cancel_auto_retrieve(short)
+        if self._auto_send_result_enabled():
+            await self._auto_send_completed_result(short, info, data=data)
+        else:
+            await self._notify_status_completed(short, info)
 
     async def _sandbox_has_file(self, task_ref: str, name: str) -> bool:
         short, _task_id, sandbox_id, key = self._resolve_file_target(task_ref)
@@ -1949,6 +2383,92 @@ class AntigravitySandboxPlugin(Star):
             await self.context.send_message(umo, chain)
         except Exception as e:
             logger.warning(f"文件状态轮询通知 {short} 失败: {e}")
+
+    async def _notify_status_completed(self, short: str, info: dict[str, str]) -> None:
+        umo = _as_str(info.get("umo"))
+        origin = _as_str(info.get("origin"))
+        if not umo:
+            logger.info(f"任务状态轮询 {short} 没有会话，跳过通知")
+            return
+        if not self._completed_notify_enabled_for(origin):
+            logger.info(
+                f"任务状态轮询检测到 {short} completed，提交来源 origin={origin or 'unknown'} "
+                "按设置只写日志，未在会话中提示"
+            )
+            return
+        text = status_poll_notice(short)
+        chain = MessageChain()
+        sender_id = _as_str(info.get("sender_id"))
+        if origin == "command" and sender_id:
+            chain.at(_as_str(info.get("sender_name")) or sender_id, sender_id)
+        chain.message(text)
+        try:
+            await self.context.send_message(umo, chain)
+        except Exception as e:
+            logger.warning(f"任务状态轮询完成通知 {short} 失败: {e}")
+
+    async def _auto_send_completed_result(
+        self, short: str, info: dict[str, str], *, data: dict[str, Any]
+    ) -> None:
+        umo = _as_str(info.get("umo"))
+        origin = _as_str(info.get("origin"))
+        if not umo:
+            logger.info(f"任务状态轮询 {short} 已完成，但没有会话，跳过自动发送结果")
+            return
+        if not self._completed_notify_enabled_for(origin):
+            logger.info(
+                f"任务状态轮询检测到 {short} completed，提交来源 origin={origin or 'unknown'} "
+                "按设置只写日志，未自动发送结果"
+            )
+            return
+        task_id = _as_str(info.get("task_id"))
+        sandbox_id = _as_str(info.get("sandbox_id"))
+        receipt = await self._build_retrieve_receipt(
+            data=data,
+            task_id=task_id,
+            sandbox_id=sandbox_id,
+            short=short,
+            render_image=True,
+            umo=umo,
+        )
+        self._log_command_receipt("【自动发送取回回执】", receipt.text)
+        sender_id = _as_str(info.get("sender_id"))
+        sender_name = _as_str(info.get("sender_name")) or sender_id
+        sent = False
+        if receipt.image_path:
+            # QQ 官方机器人：At 会被渲染成 <qqbot-at-user .../>，只有纯文本（markdown）
+            # 消息才会解析；带图片的消息走 content 模式，标签会原样显示。
+            # 所以 @ 与文字单独成一条，图片（及产物路径）另发一条。
+            header = MessageChain()
+            if origin == "command" and sender_id:
+                header.at(sender_name, sender_id)
+            header.message(f"任务 {short} 已完成：")
+            try:
+                await self.context.send_message(umo, header)
+            except Exception as e:
+                logger.warning(f"自动发送任务 {short} 完成提示失败: {e}")
+            chain = MessageChain()
+            chain.file_image(receipt.image_path)
+            extra = self._product_plain(receipt, for_llm=False, retrieve=True)
+            if extra:
+                chain.message("\n" + extra)
+            try:
+                await self.context.send_message(umo, chain)
+                sent = True
+            except Exception as e:
+                logger.warning(f"自动发送任务 {short} 回执图片失败，回退文本发送: {e}")
+        if not sent:
+            chain = MessageChain()
+            if origin == "command" and sender_id:
+                chain.at(sender_name, sender_id)
+            chain.message(self._command_retrieve_reply(receipt))
+            try:
+                await self.context.send_message(umo, chain)
+                sent = True
+            except Exception as e:
+                logger.warning(f"自动发送任务 {short} 回执文本失败: {e}")
+        if sent:
+            self._mark_short_retrieved(short, receipt.status or "completed")
 
     def _computer_use_runtime(self, event: Any) -> str:
         umo = _as_str(getattr(event, "unified_msg_origin", "")) if event is not None else ""
@@ -2231,6 +2751,7 @@ class AntigravitySandboxPlugin(Star):
                     self._save_key_mapping()
                     self._save_pending_retrieve()
                     self._save_file_polls()
+                    self._save_cancel_checks()
         logger.info(
             f"环境回收[{reason or 'manual'}] scope={scope} listed={listed} "
             f"deleted={deleted} skipped={skipped} failed={failed} "
@@ -2345,6 +2866,8 @@ class AntigravitySandboxPlugin(Star):
             if short in self._file_polls:
                 self._file_polls.pop(short, None)
                 changed = True
+            if self._cancel_upstream_cancel_check(short, save=False):
+                changed = True
             if item:
                 tid = _as_str(item.get("task_id"))
                 if tid:
@@ -2362,6 +2885,7 @@ class AntigravitySandboxPlugin(Star):
             self._save_key_mapping()
             self._save_pending_retrieve()
             self._save_file_polls()
+            self._save_cancel_checks()
         return changed
 
     def _load_short_index(self) -> dict[str, dict[str, str]]:
@@ -2430,6 +2954,7 @@ class AntigravitySandboxPlugin(Star):
         drop = min(drop, len(keys))
         pending_changed = False
         polls_changed = False
+        cancel_checks_changed = False
         for key in keys[:drop]:
             self._short_index.pop(key, None)
             if key in self._pending_retrieve:
@@ -2438,10 +2963,14 @@ class AntigravitySandboxPlugin(Star):
             if key in self._file_polls:
                 self._file_polls.pop(key, None)
                 polls_changed = True
+            if self._cancel_upstream_cancel_check(key, save=False):
+                cancel_checks_changed = True
         if pending_changed:
             self._save_pending_retrieve()
         if polls_changed:
             self._save_file_polls()
+        if cancel_checks_changed:
+            self._save_cancel_checks()
         self._save_short_index()
         logger.info(
             f"task_index.json 已满 {SHORT_INDEX_LIMIT} 条，丢弃最早 {drop} 条，剩余 {len(self._short_index)}"
@@ -2503,6 +3032,12 @@ class AntigravitySandboxPlugin(Star):
         last_status = _as_str(src.get("last_status"))
         if last_status:
             dest["last_status"] = last_status
+        stopped_by_user = _as_str(src.get("stopped_by_user"))
+        if stopped_by_user:
+            dest["stopped_by_user"] = stopped_by_user
+        stopped_task_id = _as_str(src.get("stopped_task_id"))
+        if stopped_task_id:
+            dest["stopped_task_id"] = stopped_task_id
 
     def _mark_round_outputs(
         self,
@@ -2571,6 +3106,8 @@ class AntigravitySandboxPlugin(Star):
         if short in self._file_polls:
             self._file_polls.pop(short, None)
             changed = True
+        if self._cancel_upstream_cancel_check(short, save=False):
+            changed = True
         if item:
             task_id = _as_str(item.get("task_id"))
             if task_id and self._key_mapping.get(task_id):
@@ -2582,6 +3119,7 @@ class AntigravitySandboxPlugin(Star):
             self._save_short_index()
             self._save_pending_retrieve()
             self._save_file_polls()
+            self._save_cancel_checks()
             self._save_key_mapping()
         return changed
 
@@ -2708,18 +3246,22 @@ class AntigravitySandboxPlugin(Star):
         prev_status = _as_str(item.get("last_status")).lower() or "unknown"
         self._cancel_auto_retrieve(short)
         self._cancel_file_poll(short)
+        self._cancel_upstream_cancel_check(short)
+        self._mark_stopped_by_user(short, task_id)
         try:
             await self._client().cancel_interaction(task_id, api_key=key)
         except GeminiClientError as e:
             if e.status_code == 404:
                 logger.info(f"停止任务 {short} 远端交互已不存在或已结束（404）")
             else:
+                self._clear_stopped_by_user(short, task_id)
                 logger.warning(f"停止任务 {short} 远端失败: {e}")
                 return (
                     False,
                     f"停止任务 {short} 远端调用失败（{e}）。",
                 )
         except Exception as e:
+            self._clear_stopped_by_user(short, task_id)
             logger.error(f"停止任务 {short} 未预期错误: {type(e).__name__}: {e}")
             return (
                 False,
@@ -2784,7 +3326,11 @@ class AntigravitySandboxPlugin(Star):
                     continue
                 if status not in TERMINAL_STATUS:
                     continue
-                if short in self._file_polls or short in self._pending_retrieve:
+                if (
+                    short in self._file_polls
+                    or short in self._pending_retrieve
+                    or short in self._cancel_checks_map()
+                ):
                     continue
                 recorded = _parse_iso(_as_str(item.get("recorded_at")))
                 if recorded is not None:
@@ -4086,7 +4632,7 @@ class AntigravitySandboxPlugin(Star):
             )
             + (
                 completed_marker_instruction(stamp)
-                if self._file_poll_enabled()
+                if self._uses_file_marker_poll()
                 else ""
             )
         )
@@ -4250,18 +4796,29 @@ class AntigravitySandboxPlugin(Star):
             expected_urls=expected_urls,
             expected_paths=expected_paths,
         )
-        self._schedule_auto_retrieve(short, task_id=task_id, sandbox_id=sandbox)
-        marker_path = stamped_completed_path(stamp) if self._file_poll_enabled() else ""
-        self._schedule_file_poll(
-            short,
-            task_id=task_id,
-            sandbox_id=sandbox,
-            result_path=marker_path,
-            notify=notify,
-        )
         status = _as_str(data.get("status")) or "unknown"
         if status in {"", "unknown"} and bool(payload.get("background")):
             status = "in_progress"
+        self._schedule_auto_retrieve(short, task_id=task_id, sandbox_id=sandbox)
+        poll_mode = self._poll_mode()
+        marker_path = (
+            stamped_completed_path(stamp) if self._uses_file_marker_poll() else ""
+        )
+        if not file_poll_should_stop(status):
+            self._schedule_file_poll(
+                short,
+                task_id=task_id,
+                sandbox_id=sandbox,
+                result_path=marker_path,
+                mode=poll_mode,
+                notify=notify,
+            )
+            self._schedule_upstream_cancel_check(
+                short,
+                task_id=task_id,
+                sandbox_id=sandbox,
+                notify=notify,
+            )
         self._set_short_status(short, status)
         self._touch_sandbox(sandbox, status=status)
         output = extract_output_text(data)
@@ -4580,6 +5137,7 @@ class AntigravitySandboxPlugin(Star):
                 )
             auto_retrieved = True
         self._cancel_file_poll(gate_short)
+        self._cancel_upstream_cancel_check(gate_short)
 
         assigned_key = assigned_key or self._find_key_for(
             task_id=task_id, sandbox_id=sandbox_id
@@ -4627,7 +5185,7 @@ class AntigravitySandboxPlugin(Star):
         )
         tail_instruction = (
             completed_marker_instruction(stamp)
-            if self._file_poll_enabled()
+            if self._uses_file_marker_poll()
             else ""
         )
         put_notes: list[str] = []
@@ -4747,20 +5305,31 @@ class AntigravitySandboxPlugin(Star):
             expected_urls=expected_urls,
             expected_paths=expected_paths,
         )
-        self._schedule_auto_retrieve(
-            short, task_id=new_task_id, sandbox_id=returned_sandbox
-        )
-        marker_path = stamped_completed_path(stamp) if self._file_poll_enabled() else ""
-        self._schedule_file_poll(
-            short,
-            task_id=new_task_id,
-            sandbox_id=returned_sandbox,
-            result_path=marker_path,
-            notify=notify,
-        )
         status = _as_str(data.get("status")) or "unknown"
         if status in {"", "unknown"} and bool(payload.get("background")):
             status = "in_progress"
+        self._schedule_auto_retrieve(
+            short, task_id=new_task_id, sandbox_id=returned_sandbox
+        )
+        poll_mode = self._poll_mode()
+        marker_path = (
+            stamped_completed_path(stamp) if self._uses_file_marker_poll() else ""
+        )
+        if not file_poll_should_stop(status):
+            self._schedule_file_poll(
+                short,
+                task_id=new_task_id,
+                sandbox_id=returned_sandbox,
+                result_path=marker_path,
+                mode=poll_mode,
+                notify=notify,
+            )
+            self._schedule_upstream_cancel_check(
+                short,
+                task_id=new_task_id,
+                sandbox_id=returned_sandbox,
+                notify=notify,
+            )
         self._set_short_status(short, status)
         self._touch_sandbox(returned_sandbox, status=status)
         output = extract_output_text(data)
@@ -4929,10 +5498,31 @@ class AntigravitySandboxPlugin(Star):
             self._mark_short_retrieved(short, status)
         elif short:
             self._set_short_status(short, status)
-        # 问到 in_progress / queued 说明任务还在跑，.completed 轮询不能停。
+        # 问到 in_progress / queued 说明任务还在跑，完成轮询与 1 分钟上游取消检测不能停。
         # 只有终态（完成、失败、取消等）才停，避免 /agr 查一次就把提醒掐掉。
         if cancel_file_poll and short and file_poll_should_stop(status):
             self._cancel_file_poll(short)
+            self._cancel_upstream_cancel_check(short)
+        return await self._build_retrieve_receipt(
+            data=data,
+            task_id=task_id,
+            sandbox_id=sandbox_id,
+            short=short,
+            render_image=render_image,
+            umo=umo,
+        )
+
+    async def _build_retrieve_receipt(
+        self,
+        *,
+        data: dict[str, Any],
+        task_id: str,
+        sandbox_id: str,
+        short: str,
+        render_image: bool = False,
+        umo: str | None = None,
+    ) -> HandlerReceipt:
+        status = _as_str(data.get("status")) or "unknown"
         output = extract_output_text(data)
         steps = summarize_steps(data)
         item = self._short_index.get(short) or {} if short else {}
@@ -4964,7 +5554,8 @@ class AntigravitySandboxPlugin(Star):
             status=status,
             output=output,
             steps=steps,
-            expected_urls=expected_urls, expected_paths=expected_paths,
+            expected_urls=expected_urls,
+            expected_paths=expected_paths,
         )
         if render_image and receipt_image_applies(
             self._image_receipt_enabled(),
@@ -6633,6 +7224,7 @@ class AntigravitySandboxPlugin(Star):
             self._file_poll_task,
             self._pull_cleanup_task,
             *list(self._agget_tasks),
+            *list(self._cancel_check_tasks_map().values()),
         ):
             if task is not None and not task.done():
                 task.cancel()

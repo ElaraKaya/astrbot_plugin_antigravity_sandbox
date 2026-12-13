@@ -1174,13 +1174,76 @@ class SourceTests(unittest.TestCase):
         self.assertNotIn("卡住 20MB", text)
         self.assertIn("默认不限制", text)
         self.assertIn("回执图床 URL", schema)
-        self.assertIn("完成标记提醒", schema)
-        self.assertIn("完成标记查询间隔", schema)
+        self.assertIn("任务完成检测", schema)
+        self.assertIn("完成检测间隔", schema)
+        self.assertIn("完成检测方式", schema)
+        self.assertIn("任务状态检测 (测试)", schema)
+        self.assertIn("完成后自动发送结果", schema)
+        self.assertIn("上游取消检测", schema)
         self.assertNotIn("取回文件查询状态", schema)
         self.assertIn('"probe"', schema)
         self.assertIn("测试功能", schema)
         self.assertIn("未备案域名", schema)
         self.assertNotIn('f"taskid: {short}"', text)
+
+    def test_config_schema_conditional_ui_visibility(self):
+        schema = json.loads((ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
+
+        # 接入与模型：关闭启用系统提示词后隐藏 instruction
+        model_items = schema["model"]["items"]
+        self.assertEqual(model_items["instruction"]["condition"], {"instruction_enabled": True})
+
+        # 聊天拉取：关闭拉取进度反馈后隐藏 progress_mb
+        pull_items = schema["pull"]["items"]
+        self.assertEqual(pull_items["progress_mb"]["condition"], {"progress": True})
+
+        # 取回回执：图片回执与完成检测联动
+        receipt_items = schema["receipt"]["items"]
+        self.assertEqual(
+            receipt_items["image_receipt_min_length"]["description"],
+            "图片回执最少字符数",
+        )
+        self.assertEqual(
+            receipt_items["image_receipt_min_length"]["condition"],
+            {"image_receipt": True},
+        )
+        self.assertEqual(
+            receipt_items["receipt_template"]["condition"],
+            {"image_receipt": True},
+        )
+        self.assertIs(receipt_items["upstream_cancel_check"]["default"], True)
+        self.assertEqual(receipt_items["poll_mode"]["options"], ["file", "status"])
+        self.assertEqual(receipt_items["poll_mode"]["default"], "file")
+        self.assertIn("(测试)", receipt_items["poll_mode"]["labels"][1])
+        self.assertEqual(
+            receipt_items["poll_mode"]["condition"],
+            {"file_status_poll": True},
+        )
+        self.assertEqual(
+            receipt_items["file_poll_interval"]["condition"],
+            {"file_status_poll": True},
+        )
+        self.assertIs(receipt_items["auto_send_result"]["default"], False)
+        self.assertEqual(
+            receipt_items["auto_send_result"]["condition"],
+            {"file_status_poll": True, "poll_mode": "status"},
+        )
+
+        # 图床上传：关闭总开关隐藏全部子项；关闭回执图床 URL 隐藏回执基础地址
+        host_items = schema["image_host"]["items"]
+        for key in ("webhook_url", "public_base_url", "token", "prefix", "receipt_url"):
+            self.assertEqual(host_items[key]["condition"], {"enabled": True})
+        self.assertEqual(
+            host_items["receipt_base_url"]["condition"],
+            {"enabled": True, "receipt_url": True},
+        )
+
+        # 沙盒环境回收：关闭自动回收/自动清理会话后隐藏对应子项
+        env_items = schema["environment"]["items"]
+        for key in ("idle_ttl_hours", "keep_recent", "scope"):
+            self.assertEqual(env_items[key]["condition"], {"auto_cleanup": True})
+        for key in ("session_idle_hours", "session_keep_recent"):
+            self.assertEqual(env_items[key]["condition"], {"cleanup_sessions": True})
 
 
 class CredentialTests(unittest.TestCase):
@@ -1602,6 +1665,8 @@ class ReceiptFormatTests(unittest.TestCase):
             "is_completed_marker_path",
             "completed_marker_instruction",
             "file_poll_notice",
+            "status_poll_notice",
+            "upstream_cancel_notice",
             "file_poll_should_stop",
             "_output_file_names",
             "_as_str",
@@ -1687,7 +1752,18 @@ class ReceiptFormatTests(unittest.TestCase):
             helpers["stamped_completed_path"]("260928153045"),
             "/workspace/260928153045_result.md".replace("_result.md", ".completed"),
         )
-        self.assertEqual(helpers["file_poll_notice"]("0001"), "任务 0001 可能已经完成，请使用 /agr 0001 取回")
+        notice = helpers["file_poll_notice"]("0001")
+        self.assertIn("0001", notice)
+        self.assertIn("可能已经完成", notice)
+        self.assertIn("/agget 0001", notice)
+        self.assertIn("/agr 0001", notice)
+        status_notice = helpers["status_poll_notice"]("0001")
+        self.assertIn("completed", status_notice)
+        self.assertIn("/agr 0001", status_notice)
+        cancel_notice = helpers["upstream_cancel_notice"]("0001")
+        self.assertIn("0001", cancel_notice)
+        self.assertIn("cancelled", cancel_notice)
+        self.assertIn("疑似已被上游取消", cancel_notice)
 
     def test_completed_marker_path_filter(self):
         helpers = self._helpers()
